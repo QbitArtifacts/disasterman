@@ -28,3 +28,17 @@ mtime_ms = 1797098412986
 storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:70925702-1f5b-4be3-9423-cb3200194b16/eb3d3a46-5fbb-46d0-b6ff-64d12581d72b/f8373fe5-ebef-4f01-b395-b7b66aa1d583"
 storage_version_token = "1797098446458102"
 content_type = "image/svg+xml"
+
+[[outputs]]
+id = "9n8e2DFiEX_YGMd-L8n-Z"
+uri = "file://docs/panel-dashboard.jpg"
+type = "image"
+title = "Captura del panel web de DisasterMan"
+description = "Vista principal del panel con nodos Swarm, volúmenes protegidos, estado Hot Restore y actividad reciente."
+logical_id = "70d8bb43-2439-4c54-b39d-a013a63cd94c"
+content_hash = "sha256:fb719a7a4c1dc21ecfcfeffdf9cbc6ff888225df7077e7c2c2e3e09431728c1e"
+size = 113959
+mtime_ms = 1797113493968
+storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:70925702-1f5b-4be3-9423-cb3200194b16/70d8bb43-2439-4c54-b39d-a013a63cd94c/22091d20-02b5-4b3f-80e4-1317ffa31e0b"
+storage_version_token = "1797113509053379"
+content_type = "image/jpeg"
