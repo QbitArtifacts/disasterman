@@ -15,11 +15,13 @@ pulls incremental backups from each node over an encrypted overlay network and S
 - **No incoming SSH on the server (pure pull mode):** When no legacy push secrets are mounted, the
   server does not start `sshd` at all and runs `rdiffweb` and the pull scheduler as the
   unprivileged `disasterman` user whenever volume permissions allow.
-- **Read-only restricted agents:** Each agent runs a hardened `sshd` on port `2222`, mounts
-  `/var/lib/docker/volumes` read-only (`:ro`), and enforces a forced-command wrapper
-  (`/usr/local/bin/disasterman-ssh-command.sh`) that allows only `node-info` metadata and
-  `rdiff-backup --server --restrict-read-only /volumes`. All shell access, SFTP, and forwarding are
-  disabled.
+- **Restricted agents with opt-out hot restore (`ALLOW_HOT_RESTORE=true`):** Each agent runs a
+  hardened `sshd` on port `2222` and enforces a forced-command wrapper
+  (`/usr/local/bin/disasterman-ssh-command.sh`) that allows only `node-info` metadata (including
+  active named volumes and sizes), `rdiff-backup --server --restrict-read-only /volumes` for pull
+  backups, and `rdiff-backup --server --restrict /volumes` for hot restores. All shell access,
+  SFTP, and forwarding are disabled. For sensitive nodes that must remain strictly read-only, set
+  `ALLOW_HOT_RESTORE=false` and mount `/var/lib/docker/volumes:/volumes:ro`.
 - **Zero-secret auto-pairing by default (`AUTO_PAIRING=true`):** No Docker Swarm secrets are required
   to deploy. On first boot the server generates its own unique ed25519 SSH keypair inside its
   persistent volume and serves only its **public** key on internal port `8081` (not published;
@@ -218,8 +220,9 @@ run globally on all other nodes (`node.labels.backups != server`).
 ### Agent
 * `BACKUP_MODE` — Mode selection: `auto` (default), `pull`, `hybrid`, or `push`.
 * `NODE_NAME` — Stable node name reported to the server and used as the `/backups/<NODE_NAME>` directory (recommended: `{{.Node.Hostname}}`; default: container hostname). Must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`.
-* `AGENT_SSH_PORT` — Port for the agent's restricted read-only pull `sshd` (default: `2222`).
-* `AGENT_SSH_USER` — SSH user allowed to connect for pull backups (default: `root` to read arbitrary volume file permissions under `/volumes:ro`; can be set to `disasterman` when volume permissions allow unprivileged reads).
+* `AGENT_SSH_PORT` — Port for the agent's restricted pull/restore `sshd` (default: `2222`).
+* `AGENT_SSH_USER` — SSH user allowed to connect for pull backups and hot restores (default: `root` to read/write arbitrary volume file permissions under `/volumes`; can be set to `disasterman` when volume permissions allow unprivileged access).
+* `ALLOW_HOT_RESTORE` — Allow the server to perform hot restores directly into `/volumes` via `rdiff-backup --server --restrict /volumes` (default: `true`). Set to `false` (and mount `/var/lib/docker/volumes:/volumes:ro`) on sensitive read-only nodes.
 * `PULL_AUTHORIZED_KEY_FILE` — Path to the server's SSH public key(s) authorized to pull backups (default: `/run/secrets/server_ssh_pub`).
 * `AGENT_SSH_HOST_KEY_FILE` — Path to the agent's SSH private host key (default: `/run/secrets/agent_ssh_host_key`). If omitted, a persistent ed25519 key is generated in `AGENT_SSH_HOST_KEYS_DIR` (`/etc/ssh/agent_host_keys`).
 * `HYBRID_PUSH_SKIP_WINDOW` — Seconds after a successful pull during which a hybrid agent skips legacy push fallback runs (default: `82800`, 23 hours).
@@ -293,17 +296,33 @@ if exposed directly on an internal network), sign in with the `ADMIN_USER` accou
 and the password stored in `disasterman_admin_password`, browse the node and volume history, and
 download the files or archive you need.
 
-## Console (Server Container)
-Because agent containers expose `/volumes` strictly read-only, run CLI restores from the server
-container into a staging directory and then copy the restored data to the target volume:
+## Console & Hot Restore (Server Container)
+DisasterMan includes a built-in inventory and hot-restore engine (`/usr/local/bin/restore_engine.py`)
+that discovers active Swarm nodes over SSH, enforces per-node backup/restore locks, protects Docker
+internal files (`metadata.db`, `backingFsBlockDev`) and anonymous 64-hex volumes, and supports an
+optional `--pre-backup` safety pull before overwriting:
 
 ```bash
 # Find the running server container on the backup server node
 SERVER_CONTAINER="$(docker ps -q -f name=disasterman_disasterman)"
 
-# Example: restore a named volume from 10 days ago into a staging directory
-docker exec "$SERVER_CONTAINER" \
-    rdiff-backup --restore-as-of 10D /backups/<node-hostname>/<volume-name> /tmp/restore-staging/<volume-name>
+# Note: restore_engine.py auto-detects the server SSH key (/home/disasterman/.ssh/server_key or
+# /root/.ssh/server_key) and automatically drops to the unprivileged 'disasterman' user when
+# /backups is owned by it. You can also pass `-u disasterman` explicitly to `docker exec`.
+
+# Inspect live Swarm nodes, connectivity, and named volumes
+docker exec "$SERVER_CONTAINER" python3 /usr/local/bin/restore_engine.py inventory
+
+# List restore points for a node (or a specific volume)
+docker exec "$SERVER_CONTAINER" python3 /usr/local/bin/restore_engine.py restore-points --node <node-hostname> --volume <volume-name>
+
+# Hot-restore a single named volume (same node or cross-node with --target-node) with a safety pre-backup
+docker exec "$SERVER_CONTAINER" python3 /usr/local/bin/restore_engine.py restore-volume \
+    --source-node <node-hostname> --volume <volume-name> --at 10D --pre-backup
+
+# Hot-restore all named volumes of a node (excluding Docker internals and anonymous volumes)
+docker exec "$SERVER_CONTAINER" python3 /usr/local/bin/restore_engine.py restore-node \
+    --source-node <node-hostname> --at 10D --pre-backup
 ```
 
 # Operations & Maintenance

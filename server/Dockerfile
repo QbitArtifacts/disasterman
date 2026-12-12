@@ -32,7 +32,8 @@ COPY server/docker-entrypoint.sh /docker-entrypoint.sh
 COPY server/pull_backups.sh /usr/local/bin/pull_backups.sh
 COPY server/pull_scheduler.py /usr/local/bin/pull_scheduler.py
 COPY server/pairing_server.py /usr/local/bin/pairing_server.py
-RUN chmod +x /docker-entrypoint.sh /usr/local/bin/pull_backups.sh /usr/local/bin/pull_scheduler.py /usr/local/bin/pairing_server.py
+COPY server/restore_engine.py /usr/local/bin/restore_engine.py
+RUN chmod +x /docker-entrypoint.sh /usr/local/bin/pull_backups.sh /usr/local/bin/pull_scheduler.py /usr/local/bin/pairing_server.py /usr/local/bin/restore_engine.py
 
 EXPOSE 8080
 

@@ -79,6 +79,12 @@ export BACKUP_LOCK_FILE="${BACKUP_LOCK_FILE:-/var/lock/disasterman-backup.lock}"
 export PULL_LAST_SUCCESS_FILE="${PULL_LAST_SUCCESS_FILE:-/var/lib/disasterman/last-pull-success}"
 export HYBRID_PUSH_SKIP_WINDOW="${HYBRID_PUSH_SKIP_WINDOW:-82800}"
 export RDIFF_BACKUP_BIN="${RDIFF_BACKUP_BIN:-/usr/bin/rdiff-backup}"
+export ALLOW_HOT_RESTORE="${ALLOW_HOT_RESTORE:-true}"
+
+if [[ "$ALLOW_HOT_RESTORE" != "true" && "$ALLOW_HOT_RESTORE" != "false" ]]; then
+    log "ERROR" "Invalid ALLOW_HOT_RESTORE '$ALLOW_HOT_RESTORE': expected 'true' or 'false'."
+    exit 1
+fi
 
 # Secret paths for Pull (new) and Push (legacy)
 PULL_AUTHORIZED_KEY_FILE="${PULL_AUTHORIZED_KEY_FILE:-/run/secrets/server_ssh_pub}"
@@ -239,6 +245,7 @@ configure_pull_sshd() {
         printf 'BACKUP_LOCK_FILE=%q\n' "$BACKUP_LOCK_FILE"
         printf 'PULL_LAST_SUCCESS_FILE=%q\n' "$PULL_LAST_SUCCESS_FILE"
         printf 'RDIFF_BACKUP_BIN=%q\n' "$RDIFF_BACKUP_BIN"
+        printf 'ALLOW_HOT_RESTORE=%q\n' "$ALLOW_HOT_RESTORE"
     } > "$AGENT_PULL_ENV_FILE"
     chmod 644 "$AGENT_PULL_ENV_FILE"
 
@@ -270,7 +277,7 @@ PermitUserEnvironment no
 UsePAM no
 EOF
     chmod 600 "$AGENT_SSHD_CONFIG"
-    log "INFO" "Configured restricted read-only pull SSH service on port $AGENT_SSH_PORT for user '$AGENT_SSH_USER' ($key_count authorized key(s))."
+    log "INFO" "Configured restricted pull SSH service on port $AGENT_SSH_PORT for user '$AGENT_SSH_USER' ($key_count authorized key(s), allow_hot_restore=$ALLOW_HOT_RESTORE)."
 }
 
 configure_push_cron() {

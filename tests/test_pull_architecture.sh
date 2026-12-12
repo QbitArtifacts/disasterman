@@ -38,11 +38,11 @@ for script in \
     "$REPO_ROOT/server/pull_backups.sh"; do
     bash -n "$script" || fail "bash -n failed for $script"
 done
-python3 -m py_compile "$REPO_ROOT/server/pull_scheduler.py" "$REPO_ROOT/server/pairing_server.py"
+python3 -m py_compile "$REPO_ROOT/server/pull_scheduler.py" "$REPO_ROOT/server/pairing_server.py" "$REPO_ROOT/server/restore_engine.py"
 pass "All shell and Python scripts pass syntax validation"
 
-echo "=== 2. Pull scheduler unit tests ==="
-python3 -m unittest "$REPO_ROOT/tests/test_pull_scheduler.py"
+echo "=== 2. Pull scheduler & restore engine unit tests ==="
+python3 -m unittest "$REPO_ROOT/tests/test_pull_scheduler.py" "$REPO_ROOT/tests/test_restore_engine.py"
 CRON_SCHEDULE="0 4 * * *" python3 "$REPO_ROOT/server/pull_scheduler.py" --validate
 if CRON_SCHEDULE="invalid cron" python3 "$REPO_ROOT/server/pull_scheduler.py" --validate 2>/dev/null; then
     fail "pull_scheduler.py --validate should reject invalid schedule"
@@ -62,7 +62,13 @@ echo "=== 4. Agent forced-command SSH wrapper tests ==="
 VOL_DIR="$TMP_DIR/volumes"
 ANON_VOL="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 NAMED_VOL="postgres_data"
-mkdir -p "$VOL_DIR/$ANON_VOL" "$VOL_DIR/$NAMED_VOL"
+NAMED_VOL_2="redis_data"
+mkdir -p "$VOL_DIR/$ANON_VOL/_data" "$VOL_DIR/$NAMED_VOL/_data" "$VOL_DIR/$NAMED_VOL_2/_data"
+printf 'live-pg-data\n' > "$VOL_DIR/$NAMED_VOL/_data/live.txt"
+printf 'live-redis-data\n' > "$VOL_DIR/$NAMED_VOL_2/_data/live.txt"
+printf 'anon-keep-me\n' > "$VOL_DIR/$ANON_VOL/_data/anon.txt"
+printf 'DOCKER-METADATA-DB\n' > "$VOL_DIR/metadata.db"
+printf 'DOCKER-BACKING-DEV\n' > "$VOL_DIR/backingFsBlockDev"
 
 MOCK_RDIFF_AGENT="$TMP_DIR/mock-rdiff-agent.sh"
 MOCK_RDIFF_AGENT_LOG="$TMP_DIR/mock-rdiff-agent.log"
@@ -81,20 +87,28 @@ PULL_MARKER="$TMP_DIR/last-pull-success"
     printf 'BACKUP_LOCK_FILE=%q\n' "$TMP_DIR/agent.lock"
     printf 'PULL_LAST_SUCCESS_FILE=%q\n' "$PULL_MARKER"
     printf 'RDIFF_BACKUP_BIN=%q\n' "$MOCK_RDIFF_AGENT"
+    printf 'ALLOW_HOT_RESTORE=%q\n' "true"
 } > "$AGENT_ENV_FILE"
 
-# 4a. node-info returns NODE_NAME, VOLUMES_DIR, and excludes only 64-hex anonymous volume
+# 4a. node-info returns NODE_NAME, VOLUMES_DIR, hot-restore flags, named volumes with sizes, and excludes only 64-hex anonymous volume
 node_info_out="$(AGENT_PULL_ENV_FILE="$AGENT_ENV_FILE" SSH_ORIGINAL_COMMAND="node-info" bash "$REPO_ROOT/agent/disasterman-ssh-command.sh")"
 grep -qx "NODE_NAME=worker-node-01" <<< "$node_info_out" || fail "Missing NODE_NAME in node-info"
 grep -qx "VOLUMES_DIR=$VOL_DIR" <<< "$node_info_out" || fail "Missing VOLUMES_DIR in node-info"
+grep -qx "ALLOW_HOT_RESTORE=true" <<< "$node_info_out" || fail "Missing ALLOW_HOT_RESTORE=true in node-info"
+grep -qx "VOLUMES_WRITABLE=true" <<< "$node_info_out" || fail "Missing VOLUMES_WRITABLE=true in node-info"
 grep -qx "EXCLUDE=$VOL_DIR/$ANON_VOL" <<< "$node_info_out" || fail "Missing anonymous volume EXCLUDE in node-info"
-if grep -q "$NAMED_VOL" <<< "$node_info_out"; then
+grep -Eq "^VOLUME=$NAMED_VOL [1-9][0-9]*$" <<< "$node_info_out" || fail "Missing named volume '$NAMED_VOL' with positive size in node-info: $node_info_out"
+grep -Eq "^VOLUME=$NAMED_VOL_2 [1-9][0-9]*$" <<< "$node_info_out" || fail "Missing named volume '$NAMED_VOL_2' with positive size in node-info"
+if grep -q "^EXCLUDE=.*$NAMED_VOL" <<< "$node_info_out"; then
     fail "Named volume should NOT be excluded in node-info"
 fi
-pass "Agent wrapper node-info returns validated metadata and excludes only anonymous volumes"
+if grep -Eq "^VOLUME=(metadata\.db|backingFsBlockDev|$ANON_VOL) " <<< "$node_info_out"; then
+    fail "Docker internals and anonymous volumes must NOT appear as VOLUME= in node-info"
+fi
+pass "Agent wrapper node-info returns validated metadata, named volumes with sizes, and excludes only anonymous volumes"
 
 # 4b. Unauthorized commands rejected with exit 126
-for bad_cmd in "" "id" "cat /etc/passwd" "rdiff-backup --server --restrict /" "node-info; id" "rdiff-backup --server /etc"; do
+for bad_cmd in "" "id" "cat /etc/passwd" "rdiff-backup --server --restrict /" "rdiff-backup --server --restore /etc" "node-info; id" "rdiff-backup --server /etc"; do
     rc=0
     AGENT_PULL_ENV_FILE="$AGENT_ENV_FILE" SSH_ORIGINAL_COMMAND="$bad_cmd" bash "$REPO_ROOT/agent/disasterman-ssh-command.sh" >/dev/null 2>&1 || rc=$?
     assert_eq "126" "$rc" "Unauthorized SSH command '$bad_cmd' must be refused with exit 126"
@@ -115,6 +129,35 @@ assert_eq "MOCK_RDIFF_SERVER_OK" "$rdiff_out" "rdiff-backup --server should run 
 assert_eq "--server --restrict-read-only $VOL_DIR" "$(tail -n 1 "$MOCK_RDIFF_AGENT_LOG")" "Agent wrapper must enforce --restrict-read-only on VOLUMES_DIR"
 [[ -s "$PULL_MARKER" ]] || fail "PULL_LAST_SUCCESS_FILE should be written after successful pull"
 pass "Agent wrapper enforces --restrict-read-only and updates last-pull timestamp"
+
+# 4e. rdiff-backup --server --restore invokes --restrict (writable) when ALLOW_HOT_RESTORE=true
+restore_out="$(AGENT_PULL_ENV_FILE="$AGENT_ENV_FILE" SSH_ORIGINAL_COMMAND="rdiff-backup --server --restore" bash "$REPO_ROOT/agent/disasterman-ssh-command.sh")"
+assert_eq "MOCK_RDIFF_SERVER_OK" "$restore_out" "rdiff-backup --server --restore should run mock binary"
+assert_eq "--server --restrict $VOL_DIR" "$(tail -n 1 "$MOCK_RDIFF_AGENT_LOG")" "Agent restore wrapper must enforce --restrict on VOLUMES_DIR"
+
+# 4f. Read-only node (ALLOW_HOT_RESTORE=false) refuses --restore with exit 126
+RO_AGENT_ENV_FILE="$TMP_DIR/agent-pull-ro.env"
+{
+    printf 'NODE_NAME=%q\n' "worker-node-01"
+    printf 'VOLUMES_DIR=%q\n' "$VOL_DIR"
+    printf 'BACKUP_LOCK_FILE=%q\n' "$TMP_DIR/agent.lock"
+    printf 'PULL_LAST_SUCCESS_FILE=%q\n' "$PULL_MARKER"
+    printf 'RDIFF_BACKUP_BIN=%q\n' "$MOCK_RDIFF_AGENT"
+    printf 'ALLOW_HOT_RESTORE=%q\n' "false"
+} > "$RO_AGENT_ENV_FILE"
+rc=0
+AGENT_PULL_ENV_FILE="$RO_AGENT_ENV_FILE" SSH_ORIGINAL_COMMAND="rdiff-backup --server --restore" bash "$REPO_ROOT/agent/disasterman-ssh-command.sh" >/dev/null 2>&1 || rc=$?
+assert_eq "126" "$rc" "Hot restore must be refused with exit 126 when ALLOW_HOT_RESTORE=false"
+
+# 4g. Mutual exclusion on agent lock between backup and restore
+rc=0
+(
+    exec 9>"$TMP_DIR/agent.lock"
+    flock -n 9
+    AGENT_PULL_ENV_FILE="$AGENT_ENV_FILE" SSH_ORIGINAL_COMMAND="rdiff-backup --server --restore" bash "$REPO_ROOT/agent/disasterman-ssh-command.sh" >/dev/null 2>&1
+) || rc=$?
+assert_eq "75" "$rc" "Agent must reject concurrent restore with exit 75 when backup lock is held"
+pass "Agent wrapper enforces ALLOW_HOT_RESTORE, --restrict on VOLUMES_DIR, and backup/restore mutual exclusion"
 
 # Provide a minimal envsubst fallback in PATH if gettext-base is not installed on the test host
 if ! command -v envsubst >/dev/null 2>&1; then
@@ -485,12 +528,14 @@ pass "pull_backups.sh detects and blocks duplicate NODE_NAME spoofing/collisions
 echo "=== 8. stack.yml security & pull-mode configuration checks ==="
 grep -q 'encrypted: "true"' "$REPO_ROOT/stack.yml" || fail "stack.yml must enable encrypted overlay network"
 grep -q 'NODE_NAME={{.Node.Hostname}}' "$REPO_ROOT/stack.yml" || fail "stack.yml agent must expose stable NODE_NAME={{.Node.Hostname}}"
+grep -q 'ALLOW_HOT_RESTORE=true' "$REPO_ROOT/stack.yml" || fail "stack.yml agent must enable ALLOW_HOT_RESTORE=true by default"
+grep -qE '^[[:space:]]+-[[:space:]]+/var/lib/docker/volumes:/volumes$' "$REPO_ROOT/stack.yml" || fail "stack.yml agent must mount /var/lib/docker/volumes:/volumes writable by default for hot restore"
 # Verify agent section does not mount server_ssh_key (private key)
 agent_section="$(awk '/^    agent:/,0' "$REPO_ROOT/stack.yml")"
 if grep -E '^[[:space:]]+-[[:space:]]+(server_ssh_key|agent_ssh_key)$' <<< "$agent_section"; then
     fail "stack.yml agent service must not mount server_ssh_key or legacy agent_ssh_key"
 fi
-pass "stack.yml uses encrypted overlay network, stable NODE_NAME, and zero server credentials on agents"
+pass "stack.yml uses encrypted overlay network, stable NODE_NAME, default hot-restore mount, and zero server credentials on agents"
 
 echo "=== 9. Zero-secret auto-pairing, server relocation & node reinstall tests ==="
 PAIRING_PORT_TEST="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
@@ -560,5 +605,157 @@ AGENT_SSH_USER="$CURR_USER" \
 RDIFF_BACKUP_BIN="$MOCK_PULL_RDIFF" \
 bash "$REPO_ROOT/server/pull_backups.sh"
 pass "Zero-secret pull_backups.sh reconnects seamlessly to reinstalled/recreated worker nodes with new host keys"
+
+echo "=== 10. End-to-end live SSH hot restore engine tests ==="
+# Prepare a realistic historical backup repository for worker-node-01
+HIST_REPO="$BACKUPS_DEST/worker-node-01"
+mkdir -p "$HIST_REPO/rdiff-backup-data" "$HIST_REPO/$NAMED_VOL/_data" "$HIST_REPO/$NAMED_VOL_2/_data" "$HIST_REPO/$ANON_VOL/_data"
+printf 'restored-pg-v1\n' > "$HIST_REPO/$NAMED_VOL/_data/live.txt"
+printf 'restored-redis-v1\n' > "$HIST_REPO/$NAMED_VOL_2/_data/live.txt"
+printf 'stale-anon-data\n' > "$HIST_REPO/$ANON_VOL/_data/anon.txt"
+printf 'STALE-METADATA-DB\n' > "$HIST_REPO/metadata.db"
+printf 'STALE-BACKING-DEV\n' > "$HIST_REPO/backingFsBlockDev"
+
+RESTORE_OPS_LOG="$TMP_DIR/restore-ops.log"
+MOCK_ENGINE_RDIFF="$TMP_DIR/mock-engine-rdiff.sh"
+cat > "$MOCK_ENGINE_RDIFF" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--list-increments" ]]; then
+    echo "1700000000 directory"
+    echo "1700086400 directory"
+    exit 0
+fi
+if [[ "\${1:-}" == "--list-at-time" ]]; then
+    target="\$3"
+    (cd "\$target" && find . | sed 's|^\./||')
+    exit 0
+fi
+remote_schema=""
+is_restore=0
+restore_at=""
+while [[ \$# -gt 0 ]]; do
+    case "\$1" in
+        --remote-schema) remote_schema="\$2"; shift 2 ;;
+        --exclude-filelist|--exclude-regexp) shift 2 ;;
+        --force) shift ;;
+        --restore-as-of) is_restore=1; restore_at="\$2"; shift 2 ;;
+        *) break ;;
+    esac
+done
+src="\$1"
+dst="\$2"
+if [[ -n "\$remote_schema" ]]; then
+    if [[ "\$dst" == *"::"* ]]; then
+        host="\${dst%%::*}"
+        remote_path="\${dst#*::}"
+        cmd="\${remote_schema//%s/\$host}"
+        eval "\$cmd" >/dev/null
+        echo "RESTORE|\$restore_at|\$src|\$remote_path" >> "$RESTORE_OPS_LOG"
+        rm -rf "\$remote_path"
+        cp -a "\$src" "\$remote_path"
+    else
+        host="\${src%%::*}"
+        cmd="\${remote_schema//%s/\$host}"
+        eval "\$cmd" >/dev/null
+        echo "SAFETY_PULL|\$src|\$dst" >> "$RESTORE_OPS_LOG"
+    fi
+else
+    cp -a "\$src" "\$dst"
+fi
+EOF
+chmod +x "$MOCK_ENGINE_RDIFF"
+
+run_engine_cli() {
+    BACKUPS_DIR="$BACKUPS_DEST" \
+    NODE_LOCK_DIR="$TMP_DIR" \
+    SERVER_SSH_IDENTITY_FILE="$TMP_DIR/keys/server_ssh_key" \
+    AGENT_KNOWN_HOSTS_DEST="$TMP_DIR/keys/agent_known_hosts" \
+    AGENT_TARGETS="127.0.0.1" \
+    AGENT_SSH_PORT="$TEST_PORT" \
+    AGENT_SSH_USER="$CURR_USER" \
+    AGENT_HOST_KEY_ALIAS="disasterman-agent" \
+    RDIFF_BACKUP_BIN="$MOCK_ENGINE_RDIFF" \
+    python3 "$REPO_ROOT/server/restore_engine.py" "$@"
+}
+
+# 10a. Live inventory over real SSH discovers node, named volumes, and can_hot_restore=true
+inv_json="$(run_engine_cli inventory)"
+python3 - "$inv_json" "$NAMED_VOL" "$NAMED_VOL_2" <<'PYEOF'
+import json, sys
+data = json.loads(sys.argv[1])
+assert len(data["nodes"]) == 1, data
+node = data["nodes"][0]
+assert node["node_name"] == "worker-node-01"
+assert node["online"] is True
+assert node["can_hot_restore"] is True
+live_names = [v["name"] for v in node["live_volumes"]]
+assert sys.argv[2] in live_names and sys.argv[3] in live_names, live_names
+assert "metadata.db" not in live_names
+PYEOF
+pass "Live SSH inventory discovers online Swarm node, hot-restore capability, and named volumes"
+
+# 10b. Single-volume hot restore over live SSH with --at now --pre-backup pins timestamp before safety backup
+restore_res_json="$(run_engine_cli restore-volume \
+    --source-node worker-node-01 \
+    --volume "$NAMED_VOL" \
+    --at now \
+    --target-node worker-node-01 \
+    --target-volume "${NAMED_VOL}_restored" \
+    --pre-backup)"
+python3 - "$restore_res_json" <<'PYEOF'
+import json, sys
+res = json.loads(sys.argv[1])
+assert res["ok"] is True, res
+assert res["restore_as_of"] == "now", res
+assert res["resolved_restore_as_of"] == "1700086400", res
+assert res["pre_backup_performed"] is True, res
+PYEOF
+assert_eq "restored-pg-v1" "$(cat "$VOL_DIR/${NAMED_VOL}_restored/_data/live.txt")" "Single-volume hot restore must write historical data into target volume"
+grep -q "^SAFETY_PULL|" "$RESTORE_OPS_LOG" || fail "Expected pre-restore safety pull backup when --pre-backup is set"
+grep -q "^RESTORE|1700086400|" "$RESTORE_OPS_LOG" || fail "Expected --at now --pre-backup to pass pinned epoch 1700086400 to rdiff-backup"
+rm -rf "$VOL_DIR/${NAMED_VOL}_restored"
+pass "Single-volume hot restore over live SSH pins relative --at now before safety pre-backup and restores target volume"
+
+# 10c. Full-node hot restore over live SSH restores all named volumes without corrupting metadata.db, backingFsBlockDev, or anonymous volumes
+run_engine_cli restore-node \
+    --source-node worker-node-01 \
+    --at 1700000000 \
+    --target-node worker-node-01 >/dev/null
+assert_eq "restored-pg-v1" "$(cat "$VOL_DIR/$NAMED_VOL/_data/live.txt")" "Full-node restore must restore postgres_data"
+assert_eq "restored-redis-v1" "$(cat "$VOL_DIR/$NAMED_VOL_2/_data/live.txt")" "Full-node restore must restore redis_data"
+assert_eq "DOCKER-METADATA-DB" "$(cat "$VOL_DIR/metadata.db")" "Full-node restore must NOT overwrite Docker metadata.db"
+assert_eq "DOCKER-BACKING-DEV" "$(cat "$VOL_DIR/backingFsBlockDev")" "Full-node restore must NOT overwrite Docker backingFsBlockDev"
+assert_eq "anon-keep-me" "$(cat "$VOL_DIR/$ANON_VOL/_data/anon.txt")" "Full-node restore must NOT overwrite anonymous volumes"
+pass "Full-node hot restore over live SSH restores all named volumes while preserving Docker internals and anonymous volumes"
+
+# 10d. Mutual exclusion with pull_backups.sh node lock returns exit 75
+rc=0
+(
+    exec 8>"$TMP_DIR/disasterman-node-worker-node-01.lock"
+    flock -n 8
+    run_engine_cli restore-volume --source-node worker-node-01 --volume "$NAMED_VOL" >/dev/null 2>&1
+) || rc=$?
+assert_eq "75" "$rc" "restore_engine.py must exit 75 when server node lock is held by backup"
+pass "Per-node lock mutually excludes concurrent pull backups and hot restores"
+
+# 10e. Read-only agent mode (ALLOW_HOT_RESTORE=false) refuses live SSH hot restore with exit 126
+cp "$AGENT_ENV_FILE" "$TMP_DIR/agent-pull-orig.env"
+cp "$RO_AGENT_ENV_FILE" "$AGENT_ENV_FILE"
+rc=0
+run_engine_cli restore-volume --source-node worker-node-01 --volume "$NAMED_VOL" >/dev/null 2>&1 || rc=$?
+cp "$TMP_DIR/agent-pull-orig.env" "$AGENT_ENV_FILE"
+assert_eq "126" "$rc" "Live SSH hot restore must be refused with exit 126 on read-only agent"
+pass "Live SSH hot restore respects ALLOW_HOT_RESTORE=false read-only node protection"
+
+# 10f. Downloadable archive CLI produces clean tar.gz excluding Docker internals and anonymous volumes
+ARCHIVE_OUT="$TMP_DIR/worker-node-01.tar.gz"
+run_engine_cli archive --node worker-node-01 --at 1700000000 --format tar.gz --output "$ARCHIVE_OUT" >/dev/null
+archive_listing="$(tar -tzf "$ARCHIVE_OUT")"
+grep -q "postgres_data/_data/live.txt" <<< "$archive_listing" || fail "Archive missing postgres_data"
+if grep -qE "metadata\.db|backingFsBlockDev|$ANON_VOL" <<< "$archive_listing"; then
+    fail "Archive must not include Docker internals or anonymous volumes: $archive_listing"
+fi
+pass "Downloadable archive CLI packages clean named volumes and strips Docker internals"
 
 echo "ALL TESTS PASSED!"

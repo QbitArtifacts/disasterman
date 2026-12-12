@@ -64,10 +64,15 @@ services:
             - AGENT_SSH_PORT=2222
             - PAIRING_PORT=8081
             - SERVER_PUBKEY_SYNC_INTERVAL=60
+            # Enable hot restore directly into Docker volumes by default.
+            # For sensitive/read-only nodes, set ALLOW_HOT_RESTORE=false and mount /volumes:ro below.
+            - ALLOW_HOT_RESTORE=true
             # Optional: must match server's CLUSTER_TOKEN if set
             #- CLUSTER_TOKEN=change-me-optional-token
         volumes:
-            - /var/lib/docker/volumes:/volumes:ro
+            # Mounted read-write by default to support hot restore.
+            # Change to /var/lib/docker/volumes:/volumes:ro on nodes that must remain strictly read-only.
+            - /var/lib/docker/volumes:/volumes
         networks:
             - backups
         deploy:
