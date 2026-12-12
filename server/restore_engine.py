@@ -32,7 +32,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 import zipfile
 
 
@@ -650,6 +650,147 @@ class DisasterManEngine:
         points.sort(key=lambda p: int(p["timestamp"]), reverse=True)
         return points
 
+    def list_file_revisions(self, node_name: str, rel_path: str) -> List[Dict[str, object]]:
+        """List historical revisions (newest first) for a specific file or directory path."""
+        repo_path = self._get_repo_path(node_name)
+        clean_rel = validate_rel_path(rel_path)
+        target_path = os.path.join(repo_path, clean_rel) if clean_rel else repo_path
+
+        proc = self._run_rdiff(["--list-increments", "--parsable-output", target_path])
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+            raise CommandError(f"Failed to list revisions for '{clean_rel or '/'}' on '{node_name}': {err}")
+
+        raw_entries: List[Tuple[int, str]] = []
+        for raw_line in proc.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            parts = line.split(None, 1)
+            if not parts or not parts[0].isdigit():
+                continue
+            ts = int(parts[0])
+            entry_type = parts[1].strip() if len(parts) > 1 else "regular"
+            raw_entries.append((ts, entry_type))
+
+        if not raw_entries:
+            return []
+
+        latest_ts = raw_entries[-1][0]
+        revisions: List[Dict[str, object]] = []
+        for ts, entry_type in raw_entries:
+            if entry_type.lower() == "missing":
+                continue
+            iso_time = datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            revisions.append({
+                "timestamp": ts,
+                "iso_time": iso_time,
+                "entry_type": entry_type,
+                "is_current": ts == latest_ts,
+            })
+
+        revisions.sort(key=lambda p: int(p["timestamp"]), reverse=True)
+        return revisions
+
+    @staticmethod
+    def _dir_size_bytes(path: str) -> int:
+        total = 0
+        try:
+            for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
+                for fname in filenames:
+                    full = os.path.join(dirpath, fname)
+                    try:
+                        st = os.lstat(full)
+                        total += st.st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        return total
+
+    def get_repo_latest_timestamp(self, node_name: str) -> Optional[int]:
+        """Return latest backup unix timestamp for a node repository, or None."""
+        try:
+            points = self.list_restore_points(node_name)
+        except RestoreEngineError:
+            return None
+        if not points:
+            return None
+        return int(points[0]["timestamp"])
+
+    def get_backup_stats(self) -> Dict[str, object]:
+        """Compute per-node backup size, total backup size, and filesystem disk usage."""
+        repos = self.list_backup_repositories()
+        per_node: Dict[str, Dict[str, object]] = {}
+        total_backup_bytes = 0
+        latest_overall_ts: Optional[int] = None
+
+        for node_name, info in repos.items():
+            repo_path = str(info["repo_path"])
+            size_bytes = self._dir_size_bytes(repo_path)
+            total_backup_bytes += size_bytes
+            latest_ts = self.get_repo_latest_timestamp(node_name)
+            if latest_ts is not None and (latest_overall_ts is None or latest_ts > latest_overall_ts):
+                latest_overall_ts = latest_ts
+            latest_iso = (
+                datetime.datetime.fromtimestamp(latest_ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                if latest_ts is not None
+                else None
+            )
+            per_node[node_name] = {
+                "size_bytes": size_bytes,
+                "last_backup_timestamp": latest_ts,
+                "last_backup_iso": latest_iso,
+            }
+
+        fs_total = fs_used = fs_free = 0
+        try:
+            if os.path.isdir(self.config.backups_dir):
+                usage = shutil.disk_usage(self.config.backups_dir)
+                fs_total = usage.total
+                fs_used = usage.used
+                fs_free = usage.free
+        except OSError:
+            pass
+
+        latest_overall_iso = (
+            datetime.datetime.fromtimestamp(latest_overall_ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if latest_overall_ts is not None
+            else None
+        )
+        return {
+            "total_backup_bytes": total_backup_bytes,
+            "fs_total_bytes": fs_total,
+            "fs_used_bytes": fs_used,
+            "fs_free_bytes": fs_free,
+            "last_backup_timestamp": latest_overall_ts,
+            "last_backup_iso": latest_overall_iso,
+            "per_node": per_node,
+        }
+
+    def purge_older_than(self, node_name: str, older_than: str) -> Dict[str, object]:
+        """Remove rdiff-backup increments older than `older_than` for a node."""
+        start = time.monotonic()
+        validate_node_name(node_name)
+        spec = validate_restore_point(older_than)
+        if spec == "now":
+            raise ValidationError("Retention spec cannot be 'now'.")
+        repo_path = self._get_repo_path(node_name)
+
+        with self.acquire_node_locks(node_name):
+            proc = self._run_rdiff(["--remove-older-than", spec, "--force", repo_path])
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+                raise CommandError(f"Failed to purge increments older than '{spec}' for '{node_name}': {err}")
+
+        return {
+            "ok": True,
+            "node_name": node_name,
+            "older_than": spec,
+            "output": (proc.stdout or proc.stderr or "").strip(),
+            "duration_seconds": round(time.monotonic() - start, 3),
+        }
+
     def list_volumes_at_time(self, node_name: str, restore_as_of: str = "now") -> List[str]:
         """List named volumes that existed in a node's backup at restore_as_of."""
         repo_path = self._get_repo_path(node_name)
@@ -935,9 +1076,17 @@ class DisasterManEngine:
         target_node: Optional[str] = None,
         target_volume_name: Optional[str] = None,
         pre_backup: bool = False,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
     ) -> Dict[str, object]:
         """Hot-restore a single named volume onto its original or another active Swarm node."""
         start = time.monotonic()
+        def _report(pct: int, msg: str) -> None:
+            if progress_callback is not None:
+                try:
+                    progress_callback(pct, msg)
+                except Exception:
+                    pass
+
         validate_node_name(source_node)
         validate_volume_name(volume_name)
         at_time = validate_restore_point(restore_as_of)
@@ -945,9 +1094,11 @@ class DisasterManEngine:
         resolved_target_node = validate_node_name(target_node or source_node)
         resolved_target_volume = validate_volume_name(target_volume_name or volume_name)
 
+        _report(10, f"Verificando repositorio '{source_node}' y nodo destino '{resolved_target_node}'")
         source_repo_path = self._get_repo_path(source_node)
         agent = self._resolve_writable_agent(resolved_target_node)
 
+        _report(20, f"Adquiriendo bloqueo exclusivo para '{resolved_target_node}'")
         with self.acquire_node_locks(source_node, resolved_target_node):
             available_volumes = self.list_volumes_at_time(source_node, at_time)
             if volume_name not in available_volumes:
@@ -961,8 +1112,10 @@ class DisasterManEngine:
                     effective_at_time = self._resolve_restore_point_before_safety_backup(
                         source_node, at_time, volume_name
                     )
+                _report(35, f"Ejecutando copia de seguridad previa en '{resolved_target_node}'")
                 self._run_safety_backup_locked(agent)
 
+            _report(65, f"Restaurando volumen '{volume_name}' -> '{resolved_target_node}:{resolved_target_volume}'")
             self._restore_single_volume_locked(
                 source_repo_path=source_repo_path,
                 volume_name=volume_name,
@@ -971,6 +1124,7 @@ class DisasterManEngine:
                 target_volume_name=resolved_target_volume,
             )
 
+        _report(100, f"Volumen '{volume_name}' restaurado correctamente")
         return {
             "ok": True,
             "mode": "volume",
@@ -990,19 +1144,29 @@ class DisasterManEngine:
         restore_as_of: str = "now",
         target_node: Optional[str] = None,
         pre_backup: bool = False,
+        progress_callback: Optional[Callable[[int, str], None]] = None,
     ) -> Dict[str, object]:
         """Hot-restore all named volumes of a node without touching Docker internals or anonymous volumes."""
         start = time.monotonic()
+        def _report(pct: int, msg: str) -> None:
+            if progress_callback is not None:
+                try:
+                    progress_callback(pct, msg)
+                except Exception:
+                    pass
+
         validate_node_name(source_node)
         at_time = validate_restore_point(restore_as_of)
         resolved_target_node = validate_node_name(target_node or source_node)
 
+        _report(10, f"Verificando repositorio '{source_node}' y nodo destino '{resolved_target_node}'")
         source_repo_path = self._get_repo_path(source_node)
         agent = self._resolve_writable_agent(resolved_target_node)
 
         restored_volumes: List[str] = []
         failed_volumes: List[Dict[str, str]] = []
 
+        _report(15, f"Adquiriendo bloqueo exclusivo para '{resolved_target_node}'")
         with self.acquire_node_locks(source_node, resolved_target_node):
             volumes = self.list_volumes_at_time(source_node, at_time)
             if not volumes:
@@ -1014,9 +1178,13 @@ class DisasterManEngine:
             if pre_backup:
                 if source_node == resolved_target_node:
                     effective_at_time = self._resolve_restore_point_before_safety_backup(source_node, at_time)
+                _report(25, f"Ejecutando copia de seguridad previa en '{resolved_target_node}'")
                 self._run_safety_backup_locked(agent)
 
-            for vol_name in volumes:
+            total_vols = len(volumes)
+            for idx, vol_name in enumerate(volumes, start=1):
+                pct = 35 + int(((idx - 1) / max(1, total_vols)) * 60)
+                _report(pct, f"Restaurando volumen {idx}/{total_vols}: '{vol_name}'")
                 try:
                     self._restore_single_volume_locked(
                         source_repo_path=source_repo_path,
@@ -1029,6 +1197,7 @@ class DisasterManEngine:
                 except RestoreEngineError as exc:
                     failed_volumes.append({"volume": vol_name, "error": str(exc)})
 
+        _report(100, f"Restauración finalizada ({len(restored_volumes)}/{len(volumes)} volúmenes)")
         return {
             "ok": len(failed_volumes) == 0,
             "mode": "node",

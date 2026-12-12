@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DisasterMan — Panel de Respaldo y Restauración Swarm</title>
+  <link rel="icon" type="image/svg+xml" href="/static/logo.svg">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body data-theme="orange">
+  <!-- Login View -->
+  <div id="login-view" class="login-screen hidden">
+    <div class="login-card">
+      <div class="login-brand">
+        <img src="/static/logo.svg" alt="DisasterMan" class="brand-logo-lg">
+        <div>
+          <h1 id="login-title">DisasterMan</h1>
+          <p class="muted">Respaldo y restauración en caliente para Docker Swarm</p>
+        </div>
+      </div>
+      <form id="login-form" class="form-stack">
+        <div class="field">
+          <label for="login-username">Usuario</label>
+          <input id="login-username" name="username" type="text" autocomplete="username" required placeholder="admin">
+        </div>
+        <div class="field">
+          <label for="login-password">Contraseña</label>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required placeholder="••••••••">
+        </div>
+        <div id="login-error" class="alert alert-error hidden"></div>
+        <button type="submit" id="login-submit" class="btn btn-primary btn-block">Iniciar sesión</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Authenticated App Shell -->
+  <div id="app-shell" class="app-shell hidden">
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-header">
+        <img src="/static/logo.svg" alt="DisasterMan" class="brand-logo">
+        <div class="brand-text">
+          <strong id="app-header-name">DisasterMan</strong>
+          <span class="brand-sub" id="app-mode-badge">Swarm Pull</span>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav" id="sidebar-nav">
+        <button class="nav-item active" data-view="dashboard">
+          <span class="nav-icon">&#9638;</span>
+          <span>Clúster y Nodos</span>
+        </button>
+        <button class="nav-item" data-view="jobs">
+          <span class="nav-icon">&#9881;</span>
+          <span>Trabajos</span>
+          <span id="nav-active-jobs" class="badge badge-accent hidden">0</span>
+        </button>
+        <button class="nav-item" data-view="retention" data-roles="admin,operator">
+          <span class="nav-icon">&#128465;</span>
+          <span>Retención y Purga</span>
+        </button>
+        <button class="nav-item" data-view="smtp" data-roles="admin">
+          <span class="nav-icon">&#9993;</span>
+          <span>Notificaciones SMTP</span>
+        </button>
+        <button class="nav-item" data-view="users" data-roles="admin">
+          <span class="nav-icon">&#128101;</span>
+          <span>Usuarios y Roles</span>
+        </button>
+        <button class="nav-item" data-view="audit" data-roles="admin,operator">
+          <span class="nav-icon">&#128220;</span>
+          <span>Auditoría</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="user-chip">
+          <div class="user-avatar" id="user-avatar">A</div>
+          <div class="user-meta">
+            <strong id="current-username">admin</strong>
+            <span class="muted small" id="current-role">admin</span>
+          </div>
+        </div>
+        <div class="sidebar-actions">
+          <button id="btn-change-password" class="btn btn-ghost btn-sm">Contraseña</button>
+          <button id="btn-logout" class="btn btn-ghost btn-sm">Salir</button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="btn-toggle-sidebar" class="btn btn-ghost btn-sm mobile-only" aria-label="Menú">&#9776;</button>
+          <h2 id="view-title">Clúster Docker Swarm</h2>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-refresh" class="btn btn-secondary btn-sm">Actualizar</button>
+          <button id="btn-run-backup" class="btn btn-primary btn-sm" data-roles="admin,operator">Lanzar copia ahora</button>
+        </div>
+      </header>
+
+      <main class="main-content" id="main-content">
+        <!-- Dynamic view rendered by app.js -->
+      </main>
+    </div>
+  </div>
+
+  <!-- Toast notifications -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <!-- Modal backdrop -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-dialog" id="modal-dialog">
+      <div class="modal-header">
+        <h3 id="modal-title"></h3>
+        <button id="modal-close" class="btn btn-ghost btn-sm" aria-label="Cerrar">&times;</button>
+      </div>
+      <div class="modal-body" id="modal-body"></div>
+      <div class="modal-footer" id="modal-footer"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

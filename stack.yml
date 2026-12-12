@@ -46,6 +46,7 @@ services:
             - 8080:8080
         volumes:
             - backups:/backups
+            # Persistent volume for DisasterMan web panel database, generated admin password, and SSH keys
             - web:/etc/rdiffweb
         networks:
             - backups

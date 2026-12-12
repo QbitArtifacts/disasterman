@@ -8,7 +8,7 @@ log() {
 }
 
 SSHD_PID=""
-RDIFFWEB_PID=""
+WEB_PID=""
 SCHEDULER_PID=""
 PAIRING_PID=""
 SHUTTING_DOWN=0
@@ -17,7 +17,7 @@ shutdown_services() {
     local pids=()
     [[ -n "$SCHEDULER_PID" ]] && kill -0 "$SCHEDULER_PID" 2>/dev/null && pids+=("$SCHEDULER_PID")
     [[ -n "$PAIRING_PID" ]] && kill -0 "$PAIRING_PID" 2>/dev/null && pids+=("$PAIRING_PID")
-    [[ -n "$RDIFFWEB_PID" ]] && kill -0 "$RDIFFWEB_PID" 2>/dev/null && pids+=("$RDIFFWEB_PID")
+    [[ -n "$WEB_PID" ]] && kill -0 "$WEB_PID" 2>/dev/null && pids+=("$WEB_PID")
     [[ -n "$SSHD_PID" ]] && kill -0 "$SSHD_PID" 2>/dev/null && pids+=("$SSHD_PID")
 
     if [[ "${#pids[@]}" -eq 0 ]]; then
@@ -108,11 +108,11 @@ export SMTP_FROM="${SMTP_FROM:-}"
 export SMTP_USERNAME="${SMTP_USERNAME:-}"
 export EMAIL_NOTIFICATION_TIME="${EMAIL_NOTIFICATION_TIME:-23:00}"
 
-# Supply secrets to rdiffweb via environment variables instead of writing them to rdw.conf
-export RDIFFWEB_ADMIN_PASSWORD="$ADMIN_PASSWORD"
+# Supply secrets to DisasterMan web panel via environment variables
+export DISASTERMAN_ADMIN_PASSWORD="$ADMIN_PASSWORD"
 unset ADMIN_PASSWORD
 if [[ -n "${SMTP_PASSWORD:-}" ]]; then
-    export RDIFFWEB_EMAIL_PASSWORD="$SMTP_PASSWORD"
+    export DISASTERMAN_SMTP_PASSWORD="$SMTP_PASSWORD"
     unset SMTP_PASSWORD
 fi
 
@@ -172,7 +172,7 @@ elif [[ "$RESOLVED_MODE" == "push" ]]; then
     log "WARN" "Server is running in LEGACY PUSH compatibility mode. Migrate to pull mode by removing legacy push secrets (with AUTO_PAIRING=true) or mounting server_ssh_key and agent_known_hosts."
 fi
 
-# Determine runtime user for rdiffweb and pull scheduler (prefer unprivileged 'disasterman' when viable)
+# Determine runtime user for DisasterMan web panel and pull scheduler (prefer unprivileged 'disasterman' when viable)
 SERVER_RUN_USER="${SERVER_RUN_USER:-auto}"
 EFFECTIVE_RUN_USER="root"
 
@@ -191,7 +191,7 @@ elif id -u disasterman >/dev/null 2>&1; then
             test -w "$BACKUPS_DIR" -a -w "$RDIFFWEB_CONF_DIR" 2>/dev/null; then
             EFFECTIVE_RUN_USER="disasterman"
             chown -R disasterman:disasterman "$LOCK_DIR" 2>/dev/null || true
-            log "INFO" "Running rdiffweb and pull scheduler as unprivileged user 'disasterman'."
+            log "INFO" "Running DisasterMan web panel and pull scheduler as unprivileged user 'disasterman'."
         elif [[ "$SERVER_RUN_USER" == "disasterman" ]]; then
             log "ERROR" "SERVER_RUN_USER=disasterman requested, but '$BACKUPS_DIR' or '$RDIFFWEB_CONF_DIR' is not writable by user 'disasterman'. Set CHOWN_ON_START=true or adjust volume ownership."
             exit 1
@@ -416,21 +416,11 @@ if [[ "${DRY_RUN_CONFIG_ONLY:-false}" == "true" ]]; then
     exit 0
 fi
 
-log "INFO" "Rendering rdiffweb configuration..."
 mkdir -p "$RDIFFWEB_CONF_DIR" "$BACKUPS_DIR"
-RDW_CONF="${RDIFFWEB_CONF_DIR}/rdw.conf"
-envsubst '$ADMIN_USER $HEADER_NAME $DEFAULT_THEME $EXTERNAL_URL $LOG_LEVEL $MAX_DEPTH $SMTP_HOST $SMTP_ENCRYPTION $SMTP_FROM $SMTP_USERNAME $EMAIL_NOTIFICATION_TIME' \
-    < /rdw.conf.dist > "$RDW_CONF"
-chmod 600 "$RDW_CONF"
-if [[ "$(id -u)" -eq 0 && "$EFFECTIVE_RUN_USER" != "root" ]]; then
-    chown "$EFFECTIVE_RUN_USER":"$EFFECTIVE_RUN_USER" "$RDW_CONF"
-fi
-
-log "INFO" "Validating rdiffweb configuration..."
-if ! run_as_effective_user rdiffweb --test-config -f "$RDW_CONF"; then
-    log "ERROR" "rdiffweb configuration validation failed."
-    exit 1
-fi
+export RDIFFWEB_CONF_DIR BACKUPS_DIR
+export WEB_HOST="${WEB_HOST:-0.0.0.0}"
+export WEB_PORT="${WEB_PORT:-8080}"
+WEB_SERVER_BIN="${WEB_SERVER_BIN:-/opt/disasterman/web/server.py}"
 
 if [[ "$ENABLE_LEGACY_SSHD" -eq 1 ]]; then
     mkdir -p /run/sshd
@@ -439,18 +429,18 @@ if [[ "$ENABLE_LEGACY_SSHD" -eq 1 ]]; then
     SSHD_PID=$!
 fi
 
-start_and_wait_rdiffweb() {
-    log "INFO" "Starting rdiffweb server..."
-    run_as_effective_user rdiffweb -f "$RDW_CONF" &
-    RDIFFWEB_PID=$!
+start_and_wait_web() {
+    log "INFO" "Starting DisasterMan web panel on ${WEB_HOST}:${WEB_PORT}..."
+    run_as_effective_user python3 "$WEB_SERVER_BIN" &
+    WEB_PID=$!
 
-    local timeout="${RDIFFWEB_START_TIMEOUT:-30}"
-    log "INFO" "Waiting for rdiffweb to become ready (timeout: ${timeout}s)..."
+    local timeout="${WEB_START_TIMEOUT:-${RDIFFWEB_START_TIMEOUT:-30}}"
+    log "INFO" "Waiting for DisasterMan web panel to become ready (timeout: ${timeout}s)..."
     local i
     for ((i = 1; i <= timeout; i++)); do
-        if ! kill -0 "$RDIFFWEB_PID" 2>/dev/null; then
-            wait "$RDIFFWEB_PID" 2>/dev/null || true
-            RDIFFWEB_PID=""
+        if ! kill -0 "$WEB_PID" 2>/dev/null; then
+            wait "$WEB_PID" 2>/dev/null || true
+            WEB_PID=""
             return 1
         fi
         if [[ -n "$SSHD_PID" ]] && ! kill -0 "$SSHD_PID" 2>/dev/null; then
@@ -458,7 +448,7 @@ start_and_wait_rdiffweb() {
             shutdown_services
             exit 1
         fi
-        if curl -fsS --max-time 2 http://127.0.0.1:8080/login/ >/dev/null 2>&1; then
+        if curl -fsS --max-time 2 "http://127.0.0.1:${WEB_PORT}/health" >/dev/null 2>&1; then
             return 0
         fi
         sleep 1
@@ -466,26 +456,14 @@ start_and_wait_rdiffweb() {
     return 2
 }
 
-RDW_DB="${RDIFFWEB_CONF_DIR}/rdw.db"
-HAD_EXISTING_RDW_DB=0
-[[ -f "$RDW_DB" ]] && HAD_EXISTING_RDW_DB=1
+web_status=0
+start_and_wait_web || web_status=$?
 
-rdw_status=0
-start_and_wait_rdiffweb || rdw_status=$?
-
-if [[ "$rdw_status" -eq 1 && "$HAD_EXISTING_RDW_DB" -eq 1 ]]; then
-    legacy_backup="${RDW_DB}.legacy.$(date -u +'%Y%m%dT%H%M%SZ').bak"
-    log "WARN" "rdiffweb exited during startup with an existing database (likely legacy v1.x schema). Moving '$RDW_DB' to '$legacy_backup' and reinitializing cleanly from ADMIN_PASSWORD env var (backups in '$BACKUPS_DIR' are untouched)..."
-    mv -f "$RDW_DB" "$legacy_backup"
-    rdw_status=0
-    start_and_wait_rdiffweb || rdw_status=$?
-fi
-
-if [[ "$rdw_status" -ne 0 ]]; then
-    if [[ "$rdw_status" -eq 1 ]]; then
-        log "ERROR" "rdiffweb exited unexpectedly during startup."
+if [[ "$web_status" -ne 0 ]]; then
+    if [[ "$web_status" -eq 1 ]]; then
+        log "ERROR" "DisasterMan web panel exited unexpectedly during startup."
     else
-        log "ERROR" "rdiffweb did not become ready within ${RDIFFWEB_START_TIMEOUT:-30}s."
+        log "ERROR" "DisasterMan web panel did not become ready within ${WEB_START_TIMEOUT:-${RDIFFWEB_START_TIMEOUT:-30}}s."
     fi
     shutdown_services
     exit 1
@@ -503,9 +481,9 @@ if [[ "$ENABLE_PULL" -eq 1 ]]; then
     SCHEDULER_PID=$!
 fi
 
-log "INFO" "Server initialization complete (mode=$RESOLVED_MODE, user=$EFFECTIVE_RUN_USER, rdiffweb PID=$RDIFFWEB_PID, pairing PID=${PAIRING_PID:-disabled}, scheduler PID=${SCHEDULER_PID:-disabled}, sshd PID=${SSHD_PID:-disabled})."
+log "INFO" "Server initialization complete (mode=$RESOLVED_MODE, user=$EFFECTIVE_RUN_USER, web PID=$WEB_PID, pairing PID=${PAIRING_PID:-disabled}, scheduler PID=${SCHEDULER_PID:-disabled}, sshd PID=${SSHD_PID:-disabled})."
 
-wait_pids=("$RDIFFWEB_PID")
+wait_pids=("$WEB_PID")
 [[ -n "$SSHD_PID" ]] && wait_pids+=("$SSHD_PID")
 [[ -n "$PAIRING_PID" ]] && wait_pids+=("$PAIRING_PID")
 [[ -n "$SCHEDULER_PID" ]] && wait_pids+=("$SCHEDULER_PID")
@@ -521,8 +499,8 @@ fi
 
 if [[ -n "$SSHD_PID" ]] && ! kill -0 "$SSHD_PID" 2>/dev/null; then
     log "ERROR" "sshd exited unexpectedly (status $exit_code); shutting down remaining services..."
-elif ! kill -0 "$RDIFFWEB_PID" 2>/dev/null; then
-    log "ERROR" "rdiffweb exited unexpectedly (status $exit_code); shutting down remaining services..."
+elif ! kill -0 "$WEB_PID" 2>/dev/null; then
+    log "ERROR" "DisasterMan web panel exited unexpectedly (status $exit_code); shutting down remaining services..."
 elif [[ -n "$PAIRING_PID" ]] && ! kill -0 "$PAIRING_PID" 2>/dev/null; then
     log "ERROR" "pairing server exited unexpectedly (status $exit_code); shutting down remaining services..."
 elif [[ -n "$SCHEDULER_PID" ]] && ! kill -0 "$SCHEDULER_PID" 2>/dev/null; then

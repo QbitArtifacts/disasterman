@@ -1,7 +1,7 @@
 # DisasterMan
 Backup and recovery manager tool for Docker Swarm powered by
 [rdiff-backup](https://www.nongnu.org/rdiff-backup/) for incremental copies and
-[rdiffweb](https://github.com/ikus060/rdiffweb) for browsing and restoring backups.
+a built-in custom web administration panel focused on Docker Swarm nodes, named volumes, and hot restores.
 
 ## Pull Architecture & Security Model
 DisasterMan uses a **Pull architecture** where the central _server_ automatically discovers active
@@ -13,7 +13,7 @@ pulls incremental backups from each node over an encrypted overlay network and S
   agent container is compromised, it cannot connect to the backup server, view backups of other
   nodes, or modify/delete backup history.
 - **No incoming SSH on the server (pure pull mode):** When no legacy push secrets are mounted, the
-  server does not start `sshd` at all and runs `rdiffweb` and the pull scheduler as the
+  server does not start `sshd` at all and runs the DisasterMan web panel and the pull scheduler as the
   unprivileged `disasterman` user whenever volume permissions allow.
 - **Restricted agents with opt-out hot restore (`ALLOW_HOT_RESTORE=true`):** Each agent runs a
   hardened `sshd` on port `2222` and enforces a forced-command wrapper
@@ -35,10 +35,9 @@ pulls incremental backups from each node over an encrypted overlay network and S
   them with `StrictHostKeyChecking=yes` and `HostKeyAlias=disasterman-agent`.
 - **Preserved backup layout:** Backups are stored under `/backups/<NODE_NAME>` with anonymous
   64-hex-character Docker volumes excluded, maintaining full incremental history compatibility with
-  existing `rdiff-backup` repositories and `rdiffweb`.
+  existing `rdiff-backup` repositories.
 
-The _server_ container exposes the rdiffweb UI on port `8080`. By default, pull backups run once
-per day at `04:00 UTC` (`0 4 * * *`).
+The _server_ container exposes the built-in DisasterMan web panel on port `8080` (with Swarm cluster overview, node & volume explorer by date, file revision history, archive downloads, guided hot restore for single volumes or full nodes, live job tracking, user & role management, retention/purge policies, SMTP notifications, and audit log). By default, pull backups run once per day at `04:00 UTC` (`0 4 * * *`).
 
 # For Docker Swarm
 This project is designed for Docker Swarm mode and is not supported on other orchestrators.
@@ -182,8 +181,7 @@ cleanly into `/backups/<NODE_NAME>`:
 docker service logs disasterman_disasterman
 docker service logs disasterman_agent
 ```
-Open rdiffweb and verify that the new pull increment appears seamlessly in each node's existing
-history.
+Open the DisasterMan web panel on port `8080` and verify that the new pull increment appears seamlessly in each node's existing history.
 
 ## Step 5: Switch to Pure Pull mode and remove legacy Push secrets
 1. In `stack.yml`, comment out or remove all legacy push secrets and env vars
@@ -231,7 +229,7 @@ run globally on all other nodes (`node.labels.backups != server`).
 ### Server
 * `BACKUP_MODE` — Mode selection: `auto` (default), `pull`, `hybrid`, or `push`.
 * `CRON_SCHEDULE` — Standard 5-field UTC cron schedule for pull backups (default: `0 4 * * *`, daily at 04:00 UTC).
-* `RUN_INITIAL_BACKUP` — Run an initial pull backup asynchronously right after rdiffweb starts (default: `true`).
+* `RUN_INITIAL_BACKUP` — Run an initial pull backup asynchronously right after the web panel starts (default: `true`).
 * `AGENT_SERVICE` — Swarm service name of the global agent service used for DNS discovery `tasks.<AGENT_SERVICE>` (default: `agent`).
 * `AGENT_DISCOVERY_HOST` — Override the DNS name queried to discover agent replicas (default: `tasks.<AGENT_SERVICE>`).
 * `AGENT_TARGETS` — Optional comma- or space-separated list of explicit agent hostnames/IPs (bypasses DNS discovery when set).
@@ -240,23 +238,22 @@ run globally on all other nodes (`node.labels.backups != server`).
 * `AGENT_HOST_KEY_ALIAS` — OpenSSH `HostKeyAlias` matched against `agent_known_hosts` for strict host-key verification across dynamic Swarm task IPs (default: `disasterman-agent`).
 * `SERVER_SSH_KEY_FILE` — Path to the server's SSH private key for pull mode (default: `/run/secrets/server_ssh_key`).
 * `AGENT_KNOWN_HOSTS_FILE` — Path to the `agent_known_hosts` file for strict host-key verification (default: `/run/secrets/agent_known_hosts`).
-* `SERVER_RUN_USER` — Runtime user for `rdiffweb` and the pull scheduler in pure pull mode: `auto` (default, uses unprivileged `disasterman` whenever `/backups` and `/etc/rdiffweb` are writable by it, otherwise preserves `root` for seamless upgrades), `disasterman`, or `root`.
+* `SERVER_RUN_USER` — Runtime user for the web panel and the pull scheduler in pure pull mode: `auto` (default, uses unprivileged `disasterman` whenever `/backups` and `/etc/rdiffweb` are writable by it, otherwise preserves `root` for seamless upgrades), `disasterman`, or `root`.
 * `CHOWN_ON_START` — Set to `true` once during migration to update `/backups` and `/etc/rdiffweb` ownership to the unprivileged `disasterman` user (default: `false`).
-* `HEADER_NAME` — Header title shown in the rdiffweb UI (default: `DisasterMan`).
-* `DEFAULT_THEME` — UI color theme (`default`, `blue`, `orange`, or `custom`; default: `orange`).
-* `EXTERNAL_URL` — Public base URL used for redirects and email notification links when served behind a TLS reverse proxy (e.g. `https://backups.example.com`).
-* `ADMIN_USER` — Administrator username created/managed on startup with `/backups` as its root directory (default: `admin`).
-* `ADMIN_PASSWORD_FILE` — Path to the file/secret containing the administrator password (default: `/run/secrets/admin_password`). `ADMIN_PASSWORD` is also accepted as a fallback, but secrets are strongly recommended.
-* `LOG_LEVEL` — rdiffweb logging level (`ERROR`, `WARN`, `INFO`, or `DEBUG`; default: `INFO`).
-* `MAX_DEPTH` — Maximum directory depth scanned under `/backups` to discover repositories (default: `3`).
-* `SMTP_HOST`, `SMTP_ENCRYPTION`, `SMTP_FROM`, `SMTP_USERNAME`, `SMTP_PASSWORD_FILE`, `EMAIL_NOTIFICATION_TIME` — Optional SMTP notification settings.
+* `HEADER_NAME` — Header title shown in the web panel UI (default: `DisasterMan`).
+* `DEFAULT_THEME` — UI color theme (`default`, `blue`, or `orange`; default: `orange`).
+* `EXTERNAL_URL` — Public base URL used when served behind a TLS reverse proxy (e.g. `https://backups.example.com`).
+* `ADMIN_USER` — Administrator username created/managed on startup (default: `admin`).
+* `ADMIN_PASSWORD_FILE` — Path to the file/secret containing the administrator password (default: `/run/secrets/admin_password`). `ADMIN_PASSWORD` is also accepted as a fallback, or auto-generated and persisted in `/etc/rdiffweb/.admin_password` when `AUTO_PAIRING=true`.
+* `LOG_LEVEL` — Logging level (`ERROR`, `WARN`, `INFO`, or `DEBUG`; default: `INFO`).
+* `SMTP_HOST`, `SMTP_ENCRYPTION`, `SMTP_FROM`, `SMTP_USERNAME`, `SMTP_PASSWORD_FILE`, `EMAIL_NOTIFICATION_TIME` — Optional default SMTP notification settings (also configurable from the web panel).
 * Legacy push/hybrid variables (only used in `push` or `hybrid` mode): `SSH_AUTHORIZED_KEY_FILE`, `SSH_HOST_KEY_FILE`, `SSH_ALLOW_RESTORE`.
 
 # Exposing the Web UI Securely Behind TLS
-The server container runs rdiffweb over plain HTTP on port `8080`. Do not expose port `8080` directly to the internet; place a TLS-terminating reverse proxy (such as Nginx, Traefik, or Caddy) in front of the `disasterman` service:
+The server container runs the DisasterMan web panel over plain HTTP on port `8080`. Do not expose port `8080` directly to the internet; place a TLS-terminating reverse proxy (such as Nginx, Traefik, or Caddy) in front of the `disasterman` service:
 
 1. In `stack.yml`, remove the direct `ports:` mapping (when the reverse proxy shares a Docker Swarm overlay network with `disasterman`) or restrict it to loopback (`127.0.0.1:8080:8080` when the proxy runs on the same host).
-2. Set `EXTERNAL_URL=https://backups.example.com` on the `disasterman` service so rdiffweb generates HTTPS links in redirects and email notifications.
+2. Set `EXTERNAL_URL=https://backups.example.com` on the `disasterman` service so the web panel marks session cookies as `Secure` behind HTTPS.
 3. Configure your reverse proxy to forward `Host`, `X-Real-IP`, `X-Forwarded-For`, and `X-Forwarded-Proto`:
 
 ```nginx

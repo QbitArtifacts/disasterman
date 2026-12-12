@@ -5,6 +5,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_DIR="$(mktemp -d /tmp/disasterman-test.XXXXXX)"
 SSHD_TEST_PID=""
 PAIRING_TEST_PID=""
+WEB_TEST_PID=""
 
 cleanup() {
     if [[ -n "$SSHD_TEST_PID" ]] && kill -0 "$SSHD_TEST_PID" 2>/dev/null; then
@@ -14,6 +15,10 @@ cleanup() {
     if [[ -n "$PAIRING_TEST_PID" ]] && kill -0 "$PAIRING_TEST_PID" 2>/dev/null; then
         kill "$PAIRING_TEST_PID" 2>/dev/null || true
         wait "$PAIRING_TEST_PID" 2>/dev/null || true
+    fi
+    if [[ -n "$WEB_TEST_PID" ]] && kill -0 "$WEB_TEST_PID" 2>/dev/null; then
+        kill "$WEB_TEST_PID" 2>/dev/null || true
+        wait "$WEB_TEST_PID" 2>/dev/null || true
     fi
     rm -rf "$TMP_DIR"
 }
@@ -38,16 +43,23 @@ for script in \
     "$REPO_ROOT/server/pull_backups.sh"; do
     bash -n "$script" || fail "bash -n failed for $script"
 done
-python3 -m py_compile "$REPO_ROOT/server/pull_scheduler.py" "$REPO_ROOT/server/pairing_server.py" "$REPO_ROOT/server/restore_engine.py"
+python3 -m py_compile \
+    "$REPO_ROOT/server/pull_scheduler.py" \
+    "$REPO_ROOT/server/pairing_server.py" \
+    "$REPO_ROOT/server/restore_engine.py" \
+    "$REPO_ROOT/server/web/db.py" \
+    "$REPO_ROOT/server/web/jobs.py" \
+    "$REPO_ROOT/server/web/app.py" \
+    "$REPO_ROOT/server/web/server.py"
 pass "All shell and Python scripts pass syntax validation"
 
-echo "=== 2. Pull scheduler & restore engine unit tests ==="
-python3 -m unittest "$REPO_ROOT/tests/test_pull_scheduler.py" "$REPO_ROOT/tests/test_restore_engine.py"
+echo "=== 2. Pull scheduler, restore engine & custom web panel unit tests ==="
+python3 -m unittest "$REPO_ROOT/tests/test_pull_scheduler.py" "$REPO_ROOT/tests/test_restore_engine.py" "$REPO_ROOT/tests/test_web_panel.py"
 CRON_SCHEDULE="0 4 * * *" python3 "$REPO_ROOT/server/pull_scheduler.py" --validate
 if CRON_SCHEDULE="invalid cron" python3 "$REPO_ROOT/server/pull_scheduler.py" --validate 2>/dev/null; then
     fail "pull_scheduler.py --validate should reject invalid schedule"
 fi
-pass "Pull scheduler unit and CLI validation tests passed"
+pass "Pull scheduler, restore engine, and custom web panel unit tests passed"
 
 echo "=== 3. Generate ephemeral SSH keypairs for tests ==="
 mkdir -p "$TMP_DIR/keys"
@@ -757,5 +769,44 @@ if grep -qE "metadata\.db|backingFsBlockDev|$ANON_VOL" <<< "$archive_listing"; t
     fail "Archive must not include Docker internals or anonymous volumes: $archive_listing"
 fi
 pass "Downloadable archive CLI packages clean named volumes and strips Docker internals"
+
+echo "=== 11. Custom web panel container integration & live startup checks ==="
+if grep -qi 'pip install.*rdiffweb' "$REPO_ROOT/server/Dockerfile"; then
+    fail "server/Dockerfile must no longer install rdiffweb"
+fi
+if [[ -f "$REPO_ROOT/server/rdw.conf.dist" ]]; then
+    fail "server/rdw.conf.dist should be removed after replacing rdiffweb"
+fi
+grep -q 'http://127.0.0.1:8080/health' "$REPO_ROOT/server/Dockerfile" || fail "server/Dockerfile HEALTHCHECK must probe /health"
+grep -q 'COPY server/web /opt/disasterman/web' "$REPO_ROOT/server/Dockerfile" || fail "server/Dockerfile must copy server/web into /opt/disasterman/web"
+grep -q '/etc/rdiffweb' "$REPO_ROOT/server/Dockerfile" || fail "server/Dockerfile must keep /etc/rdiffweb volume compatibility"
+
+WEB_PORT_TEST="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+mkdir -p "$TMP_DIR/web_conf"
+WEB_HOST="127.0.0.1" \
+WEB_PORT="$WEB_PORT_TEST" \
+RDIFFWEB_CONF_DIR="$TMP_DIR/web_conf" \
+BACKUPS_DIR="$BACKUPS_DEST" \
+NODE_LOCK_DIR="$TMP_DIR" \
+ADMIN_USER="admin" \
+DISASTERMAN_ADMIN_PASSWORD="StartupTestPassword123!" \
+python3 "$REPO_ROOT/server/web/server.py" >"$TMP_DIR/web.log" 2>&1 &
+WEB_TEST_PID=$!
+
+web_ready=0
+for _ in $(seq 1 30); do
+    if curl -fsS "http://127.0.0.1:${WEB_PORT_TEST}/health" >/dev/null 2>&1; then
+        web_ready=1
+        break
+    fi
+    sleep 0.1
+done
+assert_eq "1" "$web_ready" "Custom web panel did not become ready on /health: $(cat "$TMP_DIR/web.log")"
+curl -fsS "http://127.0.0.1:${WEB_PORT_TEST}/login/" | grep -q "DisasterMan" || fail "Web panel /login/ did not render DisasterMan UI"
+[[ -s "$TMP_DIR/web_conf/disasterman.db" ]] || fail "Web panel must persist SQLite database in RDIFFWEB_CONF_DIR"
+kill "$WEB_TEST_PID" 2>/dev/null || true
+wait "$WEB_TEST_PID" 2>/dev/null || true
+WEB_TEST_PID=""
+pass "Custom web panel starts cleanly, serves /health and /login/, and persists SQLite DB in /etc/rdiffweb"
 
 echo "ALL TESTS PASSED!"
