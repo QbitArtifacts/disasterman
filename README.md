@@ -3,13 +3,32 @@ Backup and recovery manager tool for Docker Swarm powered by
 [rdiff-backup](https://www.nongnu.org/rdiff-backup/) for incremental copies and
 [rdiffweb](https://github.com/ikus060/rdiffweb) for browsing and restoring backups.
 
-The system runs one _agent_ container on every worker/client node (`mode: global`) and one
-_server_ container that stores all backups. Each agent mounts `/var/lib/docker/volumes` in
-read-only mode (`:ro`) and backs up all named Docker volumes (anonymous 64-hex-character
-volumes are excluded) to the server over SSH with strict host-key verification. By default,
-backups run once per day at `04:00 UTC` (`0 4 * * *`).
+## Pull Architecture & Security Model
+DisasterMan uses a **Pull architecture** where the central _server_ automatically discovers active
+_agent_ replicas across the Docker Swarm cluster (via Swarm's internal `tasks.<service>` DNS) and
+pulls incremental backups from each node over an encrypted overlay network and SSH:
 
-The _server_ container exposes the rdiffweb UI on port `8080`.
+- **Zero server credentials on agents:** Agent containers hold only the server's SSH _public_ key
+  (`server_ssh_pub`) and their own SSH host key (`agent_ssh_host_key`). Even if a worker node or
+  agent container is compromised, it cannot connect to the backup server, view backups of other
+  nodes, or modify/delete backup history.
+- **No incoming SSH on the server (pure pull mode):** When no legacy push secrets are mounted, the
+  server does not start `sshd` at all and runs `rdiffweb` and the pull scheduler as the
+  unprivileged `disasterman` user whenever volume permissions allow.
+- **Read-only restricted agents:** Each agent runs a hardened `sshd` on port `2222`, mounts
+  `/var/lib/docker/volumes` read-only (`:ro`), and enforces a forced-command wrapper
+  (`/usr/local/bin/disasterman-ssh-command.sh`) that allows only `node-info` metadata and
+  `rdiff-backup --server --restrict-read-only /volumes`. All shell access, SFTP, and forwarding are
+  disabled.
+- **Strict host-key verification with dynamic Swarm IPs:** The server verifies every discovered
+  replica IP against `agent_known_hosts` using `StrictHostKeyChecking=yes` and OpenSSH
+  `HostKeyAlias=disasterman-agent`.
+- **Preserved backup layout:** Backups are stored under `/backups/<NODE_NAME>` with anonymous
+  64-hex-character Docker volumes excluded, maintaining full incremental history compatibility with
+  existing `rdiff-backup` repositories and `rdiffweb`.
+
+The _server_ container exposes the rdiffweb UI on port `8080`. By default, pull backups run once
+per day at `04:00 UTC` (`0 4 * * *`).
 
 # For Docker Swarm
 This project is designed for Docker Swarm mode and is not supported on other orchestrators.
@@ -20,7 +39,7 @@ Do not deploy this stack with `docker-compose`. DisasterMan backs up all named v
 Running both the server and the agent on the same host with `docker-compose` would back up the
 `backups` volume recursively and fill the disk.
 
-# Prerequisites & Installation
+# Prerequisites & Fresh Installation (Pull Mode)
 
 ## 1. Label the backup server node
 Label the Swarm node that will host the backup server so the agent is never scheduled on it:
@@ -29,7 +48,7 @@ docker node update --label-add backups=server <server-node-name>
 ```
 
 ## 2. Generate runtime SSH keys and Docker Swarm secrets
-No private keys, host keys, or default passwords are included in the repository or Docker images.
+No private keys, host keys, or default passwords are included in the Docker images.
 Generate dedicated keys outside the repository and store them as Docker Swarm secrets:
 
 ```bash
@@ -37,22 +56,22 @@ Generate dedicated keys outside the repository and store them as Docker Swarm se
 TMP_KEYS="$(mktemp -d)"
 chmod 700 "$TMP_KEYS"
 
-# 1. Agent SSH keypair (used by agents to push backups to the server)
-ssh-keygen -t ed25519 -N "" -C "disasterman-agent" -f "$TMP_KEYS/agent_ssh_key"
+# 1. Server SSH client keypair (server authenticates to agents to pull backups)
+ssh-keygen -t ed25519 -N "" -C "disasterman-server-pull" -f "$TMP_KEYS/server_ssh_key"
 
-# 2. Server SSH host keypair (identifies the server to agents)
-ssh-keygen -t ed25519 -N "" -C "disasterman-server" -f "$TMP_KEYS/server_ssh_host_key"
+# 2. Agent SSH host keypair (identifies agent replicas to the server)
+ssh-keygen -t ed25519 -N "" -C "disasterman-agent-host" -f "$TMP_KEYS/agent_ssh_host_key"
 
-# 3. Build server_known_hosts using the Swarm service name ("disasterman")
-printf 'disasterman %s\n' "$(cat "$TMP_KEYS/server_ssh_host_key.pub")" > "$TMP_KEYS/server_known_hosts"
+# 3. Build agent_known_hosts using the HostKeyAlias ("disasterman-agent")
+printf 'disasterman-agent %s\n' "$(cat "$TMP_KEYS/agent_ssh_host_key.pub")" > "$TMP_KEYS/agent_known_hosts"
 
 # 4. Create Docker Swarm secrets
-docker secret create disasterman_agent_ssh_key "$TMP_KEYS/agent_ssh_key"
-docker secret create disasterman_agent_ssh_pub "$TMP_KEYS/agent_ssh_key.pub"
-docker secret create disasterman_server_ssh_host_key "$TMP_KEYS/server_ssh_host_key"
-docker secret create disasterman_server_known_hosts "$TMP_KEYS/server_known_hosts"
+docker secret create disasterman_server_ssh_key "$TMP_KEYS/server_ssh_key"
+docker secret create disasterman_server_ssh_pub "$TMP_KEYS/server_ssh_key.pub"
+docker secret create disasterman_agent_ssh_host_key "$TMP_KEYS/agent_ssh_host_key"
+docker secret create disasterman_agent_known_hosts "$TMP_KEYS/agent_known_hosts"
 
-# 5. Create a strong admin password secret (enter password without trailing newline)
+# 5. Create a strong admin password secret (without trailing newline)
 printf '%s' 'REPLACE_WITH_STRONG_PASSWORD' | docker secret create disasterman_admin_password -
 
 # Optional: create SMTP password secret if email notifications are enabled
@@ -63,11 +82,11 @@ rm -rf "$TMP_KEYS"
 ```
 
 ## 3. Build or pin release images
-`stack.yml` pins image tags via `${DISASTERMAN_VERSION:-1.0.0}` rather than `:master` or `:latest`.
+`stack.yml` pins image tags via `${DISASTERMAN_VERSION:-2.0.0}` rather than `:master` or `:latest`.
 If building locally or pushing to your registry, tag both images with an explicit version:
 
 ```bash
-export DISASTERMAN_VERSION=1.0.0
+export DISASTERMAN_VERSION=2.0.0
 docker build -f server/Dockerfile -t qbitartifacts/disasterman:${DISASTERMAN_VERSION} .
 docker build -f agent/Dockerfile -t qbitartifacts/disasterman-agent:${DISASTERMAN_VERSION} .
 ```
@@ -80,6 +99,82 @@ cd disasterman
 docker stack deploy -c stack.yml disasterman
 ```
 
+# Zero-Downtime Migration from Push (v1.x) to Pull (v2.x)
+Existing clusters running the legacy Push architecture can migrate to Pull by updating Docker
+images in any order without interrupting scheduled backups or losing `rdiff-backup` history.
+
+Both images default to `BACKUP_MODE=auto`:
+- **Only legacy push secrets mounted** → runs in `push` compatibility mode (with a deprecation warning).
+- **Both pull and legacy push secrets mounted** → runs in `hybrid` mode: the server accepts legacy
+  pushes on port `22` while also pulling from updated agents on port `2222`; hybrid agents skip
+  duplicate legacy pushes automatically once a pull succeeds.
+- **Only pull secrets mounted** → runs in pure `pull` mode: the server disables incoming `sshd`
+  completely and agents hold no server credentials.
+
+## Step 1: Check existing `/backups/<node>` directory names
+Before switching `NODE_NAME`, inspect your existing backup directories on the server:
+```bash
+SERVER_CONTAINER="$(docker ps -q -f name=disasterman_disasterman)"
+docker exec "$SERVER_CONTAINER" ls -la /backups
+```
+`stack.yml` sets `NODE_NAME={{.Node.Hostname}}` so each node has a stable directory name across
+container recreations. If your v1.x deployment did not set `NODE_NAME` and stored backups under an
+older hostname or container ID, either:
+- Rename the existing directory on the server volume (`/backups/<old-name>` → `/backups/<swarm-node-hostname>`)
+  during a quiet window so `rdiff-backup` continues the exact same incremental history, **or**
+- Keep the previous `NODE_NAME` value on that node.
+
+## Step 2: Create the new Pull Docker Swarm secrets
+Generate and create the 4 pull secrets (`disasterman_server_ssh_key`, `disasterman_server_ssh_pub`,
+`disasterman_agent_ssh_host_key`, `disasterman_agent_known_hosts`) using the commands in
+[Prerequisites & Fresh Installation](#2-generate-runtime-ssh-keys-and-docker-swarm-secrets).
+Leave your existing v1.x push secrets intact for now.
+
+## Step 3: Deploy in Hybrid mode (zero downtime)
+Update `stack.yml` to `DISASTERMAN_VERSION=2.0.0` with **both** the new pull secrets and the
+legacy push secrets uncommented (keeping `BACKUP_MODE=auto` on both services), then deploy:
+```bash
+docker stack deploy -c stack.yml disasterman
+```
+You can also update the server image and the agent image in separate deploys in either order:
+- Updating the **server first** keeps incoming `sshd` active for v1.x push agents.
+- Updating the **agent first** keeps legacy push active until pull secrets are mounted.
+- Once both services have pull + push secrets mounted, logs will show `HYBRID migration mode`.
+  Agents record each successful pull and automatically skip redundant push runs to avoid
+  simultaneous duplicate backups.
+
+## Step 4: Verify Pull backups and history continuity
+Check the server logs to confirm every worker node was discovered via `tasks.agent` and pulled
+cleanly into `/backups/<NODE_NAME>`:
+```bash
+docker service logs disasterman_disasterman
+docker service logs disasterman_agent
+```
+Open rdiffweb and verify that the new pull increment appears seamlessly in each node's existing
+history.
+
+## Step 5: Switch to Pure Pull mode and remove legacy Push secrets
+1. In `stack.yml`, comment out or remove all legacy push secrets and env vars
+   (`agent_ssh_key`, `agent_ssh_pub`, `server_known_hosts`, `server_ssh_host_key`,
+   `SSH_AUTHORIZED_KEY_FILE`, `SSH_HOST_KEY_FILE`, `SSH_PRIVATE_KEY_FILE`, `SSH_KNOWN_HOSTS_FILE`).
+2. Redeploy the stack:
+   ```bash
+   docker stack deploy -c stack.yml disasterman
+   ```
+3. Confirm in `docker service logs disasterman_disasterman` that the server logs:
+   `Pure pull mode active: incoming SSH server (sshd) is disabled.`
+4. (Optional) To migrate an existing root-owned `/backups` volume to run as the unprivileged
+   `disasterman` user, set `CHOWN_ON_START=true` for one deploy, then remove it once ownership is
+   updated.
+5. Delete the obsolete push secrets from Docker Swarm:
+   ```bash
+   docker secret rm \
+       disasterman_agent_ssh_key \
+       disasterman_agent_ssh_pub \
+       disasterman_server_known_hosts \
+       disasterman_server_ssh_host_key
+   ```
+
 # Options
 Options are passed via environment variables, Docker Swarm secrets, and
 [node labels](https://docs.docker.com/engine/swarm/manage-nodes/).
@@ -91,30 +186,38 @@ run globally on all other nodes (`node.labels.backups != server`).
 ## Environment Variables
 
 ### Agent
-* `SERVER` — Hostname or Swarm service name of the backup server (default: `disasterman`).
-* `CRON_SCHEDULE` — Standard 5-field cron schedule for backups (default: `0 4 * * *`, daily at 04:00 UTC).
-* `SSH_PRIVATE_KEY_FILE` — Path to the runtime SSH private key (default: `/run/secrets/agent_ssh_key`).
-* `SSH_KNOWN_HOSTS_FILE` — Path to the server `known_hosts` file for strict host-key verification (default: `/run/secrets/server_known_hosts`).
-* `RUN_INITIAL_BACKUP` — Run an initial backup on container startup before starting cron (default: `true`).
-* `NODE_NAME` — Override the directory name under `/backups` for this node (default: container hostname).
+* `BACKUP_MODE` — Mode selection: `auto` (default), `pull`, `hybrid`, or `push`.
+* `NODE_NAME` — Stable node name reported to the server and used as the `/backups/<NODE_NAME>` directory (recommended: `{{.Node.Hostname}}`; default: container hostname). Must match `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`.
+* `AGENT_SSH_PORT` — Port for the agent's restricted read-only pull `sshd` (default: `2222`).
+* `AGENT_SSH_USER` — SSH user allowed to connect for pull backups (default: `root` to read arbitrary volume file permissions under `/volumes:ro`; can be set to `disasterman` when volume permissions allow unprivileged reads).
+* `PULL_AUTHORIZED_KEY_FILE` — Path to the server's SSH public key(s) authorized to pull backups (default: `/run/secrets/server_ssh_pub`).
+* `AGENT_SSH_HOST_KEY_FILE` — Path to the agent's SSH private host key (default: `/run/secrets/agent_ssh_host_key`). If omitted, a persistent ed25519 key is generated in `AGENT_SSH_HOST_KEYS_DIR` (`/etc/ssh/agent_host_keys`).
+* `HYBRID_PUSH_SKIP_WINDOW` — Seconds after a successful pull during which a hybrid agent skips legacy push fallback runs (default: `82800`, 23 hours).
+* Legacy push variables (only used in `push` or `hybrid` mode): `SERVER`, `CRON_SCHEDULE`, `SSH_PRIVATE_KEY_FILE`, `SSH_KNOWN_HOSTS_FILE`, `RUN_INITIAL_BACKUP`.
 
 ### Server
+* `BACKUP_MODE` — Mode selection: `auto` (default), `pull`, `hybrid`, or `push`.
+* `CRON_SCHEDULE` — Standard 5-field UTC cron schedule for pull backups (default: `0 4 * * *`, daily at 04:00 UTC).
+* `RUN_INITIAL_BACKUP` — Run an initial pull backup asynchronously right after rdiffweb starts (default: `true`).
+* `AGENT_SERVICE` — Swarm service name of the global agent service used for DNS discovery `tasks.<AGENT_SERVICE>` (default: `agent`).
+* `AGENT_DISCOVERY_HOST` — Override the DNS name queried to discover agent replicas (default: `tasks.<AGENT_SERVICE>`).
+* `AGENT_TARGETS` — Optional comma- or space-separated list of explicit agent hostnames/IPs (bypasses DNS discovery when set).
+* `AGENT_SSH_PORT` — SSH port used to connect to agents (default: `2222`).
+* `AGENT_SSH_USER` — SSH username used to connect to agents (default: `root`).
+* `AGENT_HOST_KEY_ALIAS` — OpenSSH `HostKeyAlias` matched against `agent_known_hosts` for strict host-key verification across dynamic Swarm task IPs (default: `disasterman-agent`).
+* `SERVER_SSH_KEY_FILE` — Path to the server's SSH private key for pull mode (default: `/run/secrets/server_ssh_key`).
+* `AGENT_KNOWN_HOSTS_FILE` — Path to the `agent_known_hosts` file for strict host-key verification (default: `/run/secrets/agent_known_hosts`).
+* `SERVER_RUN_USER` — Runtime user for `rdiffweb` and the pull scheduler in pure pull mode: `auto` (default, uses unprivileged `disasterman` whenever `/backups` and `/etc/rdiffweb` are writable by it, otherwise preserves `root` for seamless upgrades), `disasterman`, or `root`.
+* `CHOWN_ON_START` — Set to `true` once during migration to update `/backups` and `/etc/rdiffweb` ownership to the unprivileged `disasterman` user (default: `false`).
 * `HEADER_NAME` — Header title shown in the rdiffweb UI (default: `DisasterMan`).
 * `DEFAULT_THEME` — UI color theme (`default`, `blue`, `orange`, or `custom`; default: `orange`).
 * `EXTERNAL_URL` — Public base URL used for redirects and email notification links when served behind a TLS reverse proxy (e.g. `https://backups.example.com`).
 * `ADMIN_USER` — Administrator username created/managed on startup with `/backups` as its root directory (default: `admin`).
-* `ADMIN_PASSWORD_FILE` — Path to the file/secret containing the administrator password (default: `/run/secrets/admin_password`). `ADMIN_PASSWORD` is also accepted as a fallback, but secrets are strongly recommended. The password is supplied to rdiffweb via `RDIFFWEB_ADMIN_PASSWORD` and stored using Argon2 hashing rather than written to `rdw.conf`.
-* `LOG_LEVEL` — rdiffweb logging level (`ERROR`, `WARN`, `INFO`, or `DEBUG`; default: `INFO`). Logs stream to container stdout/stderr (`docker service logs disasterman_disasterman`).
+* `ADMIN_PASSWORD_FILE` — Path to the file/secret containing the administrator password (default: `/run/secrets/admin_password`). `ADMIN_PASSWORD` is also accepted as a fallback, but secrets are strongly recommended.
+* `LOG_LEVEL` — rdiffweb logging level (`ERROR`, `WARN`, `INFO`, or `DEBUG`; default: `INFO`).
 * `MAX_DEPTH` — Maximum directory depth scanned under `/backups` to discover repositories (default: `3`).
-* `SSH_AUTHORIZED_KEY_FILE` — Path to the agent SSH public key(s) (default: `/run/secrets/agent_ssh_pub`).
-* `SSH_HOST_KEY_FILE` — Path to the server SSH private host key (default: `/run/secrets/server_ssh_host_key`). If omitted, a persistent key is generated in `SSH_HOST_KEYS_DIR` (`/etc/ssh/host_keys`).
-* `SSH_ALLOW_RESTORE` — By default (`false`), agent SSH keys are restricted with `rdiff-backup --server --restrict-update-only /backups` so agents can push backups but cannot read or overwrite other nodes' backups. Set to `true` only if you need remote CLI restores over the agent key (`--restrict /backups`).
-* `SMTP_HOST` — SMTP server used for email notifications in `<host>` or `<host>:<port>` format (e.g. `smtp.example.com:587`).
-* `SMTP_ENCRYPTION` — SMTP encryption mode (`none`, `ssl`, or `starttls`; default: `none`).
-* `SMTP_FROM` — Sender email address (`From:`) for notifications.
-* `SMTP_USERNAME` — Username for SMTP authentication.
-* `SMTP_PASSWORD_FILE` — Path to the secret containing the SMTP password (default: `/run/secrets/smtp_password`). `SMTP_PASSWORD` is also accepted as a fallback and passed to rdiffweb via `RDIFFWEB_EMAIL_PASSWORD`.
-* `EMAIL_NOTIFICATION_TIME` — Daily time (`HH:MM`) when inactive-backup notification emails are sent (default: `23:00`).
+* `SMTP_HOST`, `SMTP_ENCRYPTION`, `SMTP_FROM`, `SMTP_USERNAME`, `SMTP_PASSWORD_FILE`, `EMAIL_NOTIFICATION_TIME` — Optional SMTP notification settings.
+* Legacy push/hybrid variables (only used in `push` or `hybrid` mode): `SSH_AUTHORIZED_KEY_FILE`, `SSH_HOST_KEY_FILE`, `SSH_ALLOW_RESTORE`.
 
 # Exposing the Web UI Securely Behind TLS
 The server container runs rdiffweb over plain HTTP on port `8080`. Do not expose port `8080` directly to the internet; place a TLS-terminating reverse proxy (such as Nginx, Traefik, or Caddy) in front of the `disasterman` service:
@@ -145,15 +248,12 @@ server {
 If you use Traefik in Docker Swarm, attach the `disasterman` service to your Traefik overlay network, omit `ports:`, and route HTTPS traffic to `loadbalancer.server.port=8080` with `EXTERNAL_URL` set to your public HTTPS domain.
 
 # Backup Process
-On startup, each agent loads its SSH private key and server `known_hosts` from runtime secrets,
-runs an initial backup (unless `RUN_INITIAL_BACKUP=false`), and installs the cron job defined by
-`CRON_SCHEDULE` (default: `0 4 * * *`).
-
-- Source volumes are mounted read-only (`/var/lib/docker/volumes:/volumes:ro`).
-- Overlapping runs are prevented with `flock` (`/var/lock/disasterman-backup.lock`).
-- Temporary exclude files are created with `mktemp` and always removed on exit via `trap`.
-- Cron output and errors are streamed to container stdout/stderr (`docker service logs disasterman_agent`).
-- SSH enforces `StrictHostKeyChecking=yes` and `BatchMode=yes`, and the server restricts `sshd` to `PermitRootLogin forced-commands-only` with no password authentication or forwarding.
+In Pull mode:
+1. The server's pull scheduler (`/usr/local/bin/pull_scheduler.py`) triggers `/usr/local/bin/pull_backups.sh` on startup (unless `RUN_INITIAL_BACKUP=false`) and on every matching UTC `CRON_SCHEDULE` tick.
+2. Global and per-node `flock` locks prevent overlapping pull cycles or concurrent writes to the same node directory.
+3. The server resolves `tasks.<AGENT_SERVICE>` to discover all active agent replica IPs on the encrypted `backups` overlay network.
+4. For each replica, the server queries `node-info` over SSH (with `StrictHostKeyChecking=yes` and `HostKeyAlias=disasterman-agent`), strictly validates `NODE_NAME`, blocks duplicate node names within a cycle, excludes 64-hex-character anonymous Docker volumes, and runs `rdiff-backup` into `/backups/<NODE_NAME>`.
+5. On each agent, the forced-command wrapper allows only `node-info` and `rdiff-backup --server --restrict-read-only /volumes`, rejecting all other SSH commands.
 
 # Restore Process
 
@@ -164,9 +264,8 @@ and the password stored in `disasterman_admin_password`, browse the node and vol
 download the files or archive you need.
 
 ## Console (Server Container)
-Because agent containers mount `/volumes` read-only and SSH keys are restricted to update-only
-by default, run CLI restores from the server container into a staging directory and then copy
-the restored data to the target volume:
+Because agent containers expose `/volumes` strictly read-only, run CLI restores from the server
+container into a staging directory and then copy the restored data to the target volume:
 
 ```bash
 # Find the running server container on the backup server node
@@ -179,16 +278,16 @@ docker exec "$SERVER_CONTAINER" \
 
 # Operations & Maintenance
 
-## Rotating SSH Keys
-Docker Swarm secrets are immutable. To rotate the agent keypair without downtime:
+## Rotating SSH Keys (Pull Mode)
+Docker Swarm secrets are immutable. To rotate the **server pull client keypair** without downtime:
 
-1. Generate a new ed25519 keypair (`agent_ssh_key_v2` / `agent_ssh_key_v2.pub`).
-2. Create a combined public key file containing both the current and new public keys, and create a new secret `disasterman_agent_ssh_pub_v2`.
-3. Update `stack.yml` so `disasterman` references `disasterman_agent_ssh_pub_v2` and redeploy (`docker stack deploy -c stack.yml disasterman`).
-4. Create `disasterman_agent_ssh_key_v2` with the new private key, update `stack.yml` for `agent`, and redeploy.
-5. Once all agents succeed with the new key, create `disasterman_agent_ssh_pub_v3` containing only the new public key, update `stack.yml`, redeploy, and remove the old secrets (`docker secret rm ...`).
+1. Generate a new ed25519 keypair (`server_ssh_key_v2` / `server_ssh_key_v2.pub`).
+2. Create a combined public key file containing both the current and new server public keys, and create a new secret `disasterman_server_ssh_pub_v2`.
+3. Update `stack.yml` so `agent` references `disasterman_server_ssh_pub_v2` and redeploy (`docker stack deploy -c stack.yml disasterman`).
+4. Create `disasterman_server_ssh_key_v2` with the new private key, update `stack.yml` for `disasterman`, and redeploy.
+5. Once pull backups succeed with the new key, create `disasterman_server_ssh_pub_v3` containing only the new public key, update `stack.yml`, redeploy, and remove the old secrets (`docker secret rm ...`).
 
-To rotate the server SSH host key, follow the same staged approach by putting both the old and new host public keys in `disasterman_server_known_hosts_v2` before switching `disasterman_server_ssh_host_key_v2`, then removing the old host key from `known_hosts` once the server is updated.
+To rotate the **agent SSH host key**, follow the same staged approach by listing both the old and new `disasterman-agent <pubkey>` lines in `disasterman_agent_known_hosts_v2` on the server before switching `disasterman_agent_ssh_host_key_v2` on the agents, then removing the old host key line once all replicas have rotated.
 
 ## Retention Policy
 `rdiff-backup` keeps all historical increments indefinitely until pruned. Schedule periodic
@@ -224,4 +323,13 @@ trap "rm -rf \"$TEST_DIR\"" EXIT
 rdiff-backup --restore-as-of now /backups/<node-hostname>/<volume-name> "$TEST_DIR/restored"
 ls -la "$TEST_DIR/restored"
 '
+```
+
+# Automated Checks
+Run the automated test suite to verify syntax, mode auto-detection (`pull`, `hybrid`, `push`),
+restricted read-only SSH forced commands, end-to-end SSH pull discovery/host-key verification,
+anonymous volume exclusion, hybrid deduplication, and cron schedule parsing:
+
+```bash
+bash tests/test_pull_architecture.sh
 ```

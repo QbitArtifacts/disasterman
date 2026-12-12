@@ -3,42 +3,70 @@ version: '3.7'
 volumes:
     backups:
     web:
-    ssh_host_keys:
+    # Only needed during legacy push/hybrid migration if not using a secret for server_ssh_host_key
+    #ssh_host_keys:
 
 networks:
     backups:
+        driver: overlay
+        driver_opts:
+            encrypted: "true"
 
 secrets:
     admin_password:
         external: true
         name: disasterman_admin_password
-    agent_ssh_key:
+    # Pull architecture secrets (recommended)
+    server_ssh_key:
         external: true
-        name: disasterman_agent_ssh_key
-    agent_ssh_pub:
+        name: disasterman_server_ssh_key
+    server_ssh_pub:
         external: true
-        name: disasterman_agent_ssh_pub
-    server_known_hosts:
+        name: disasterman_server_ssh_pub
+    agent_ssh_host_key:
         external: true
-        name: disasterman_server_known_hosts
-    server_ssh_host_key:
+        name: disasterman_agent_ssh_host_key
+    agent_known_hosts:
         external: true
-        name: disasterman_server_ssh_host_key
+        name: disasterman_agent_known_hosts
     # Optional: uncomment if using authenticated SMTP
     #smtp_password:
     #    external: true
     #    name: disasterman_smtp_password
+    #
+    # Legacy Push secrets (uncomment ONLY during zero-downtime hybrid migration
+    # from v1.x push deployments, then remove once pull backups are verified)
+    #agent_ssh_key:
+    #    external: true
+    #    name: disasterman_agent_ssh_key
+    #agent_ssh_pub:
+    #    external: true
+    #    name: disasterman_agent_ssh_pub
+    #server_known_hosts:
+    #    external: true
+    #    name: disasterman_server_known_hosts
+    #server_ssh_host_key:
+    #    external: true
+    #    name: disasterman_server_ssh_host_key
 
 services:
     disasterman:
-        image: qbitartifacts/disasterman:${DISASTERMAN_VERSION:-1.0.0}
+        image: qbitartifacts/disasterman:${DISASTERMAN_VERSION:-2.0.0}
         environment:
+            - BACKUP_MODE=auto
+            # Scheduled every day at 04:00 UTC
+            - CRON_SCHEDULE=0 4 * * *
+            - AGENT_SERVICE=agent
+            - AGENT_SSH_PORT=2222
+            - AGENT_HOST_KEY_ALIAS=disasterman-agent
+            - SERVER_SSH_KEY_FILE=/run/secrets/server_ssh_key
+            - AGENT_KNOWN_HOSTS_FILE=/run/secrets/agent_known_hosts
+            - SERVER_RUN_USER=auto
             - HEADER_NAME=DisasterMan
             - DEFAULT_THEME=orange
             - ADMIN_USER=admin
             - ADMIN_PASSWORD_FILE=/run/secrets/admin_password
-            - SSH_AUTHORIZED_KEY_FILE=/run/secrets/agent_ssh_pub
-            - SSH_HOST_KEY_FILE=/run/secrets/server_ssh_host_key
+            #- CHOWN_ON_START=false
             #- EXTERNAL_URL=https://backups.example.com
             #- LOG_LEVEL=INFO
             #- MAX_DEPTH=3
@@ -48,11 +76,17 @@ services:
             #- SMTP_USERNAME=myuser@example.com
             #- SMTP_PASSWORD_FILE=/run/secrets/smtp_password
             #- EMAIL_NOTIFICATION_TIME=23:00
+            # Legacy push/hybrid migration variables (remove after migration):
+            #- SSH_AUTHORIZED_KEY_FILE=/run/secrets/agent_ssh_pub
+            #- SSH_HOST_KEY_FILE=/run/secrets/server_ssh_host_key
         secrets:
             - admin_password
-            - agent_ssh_pub
-            - server_ssh_host_key
+            - server_ssh_key
+            - agent_known_hosts
             #- smtp_password
+            # Legacy push/hybrid migration secrets (remove after migration):
+            #- agent_ssh_pub
+            #- server_ssh_host_key
         # Recommended for production: remove this direct port mapping (or bind to
         # 127.0.0.1:8080:8080) and expose port 8080 behind a TLS reverse proxy
         # (Nginx, Traefik, or Caddy) with EXTERNAL_URL set to the HTTPS URL.
@@ -61,7 +95,7 @@ services:
         volumes:
             - backups:/backups
             - web:/etc/rdiffweb
-            - ssh_host_keys:/etc/ssh/host_keys
+            #- ssh_host_keys:/etc/ssh/host_keys
         networks:
             - backups
         deploy:
@@ -70,16 +104,24 @@ services:
                     - node.labels.backups == server
 
     agent:
-        image: qbitartifacts/disasterman-agent:${DISASTERMAN_VERSION:-1.0.0}
+        image: qbitartifacts/disasterman-agent:${DISASTERMAN_VERSION:-2.0.0}
         environment:
-            # Scheduled every day at 04:00 UTC
-            - CRON_SCHEDULE=0 4 * * *
-            - SERVER=disasterman
-            - SSH_PRIVATE_KEY_FILE=/run/secrets/agent_ssh_key
-            - SSH_KNOWN_HOSTS_FILE=/run/secrets/server_known_hosts
+            - BACKUP_MODE=auto
+            - NODE_NAME={{.Node.Hostname}}
+            - AGENT_SSH_PORT=2222
+            - PULL_AUTHORIZED_KEY_FILE=/run/secrets/server_ssh_pub
+            - AGENT_SSH_HOST_KEY_FILE=/run/secrets/agent_ssh_host_key
+            # Legacy push/hybrid migration variables (remove after migration):
+            #- CRON_SCHEDULE=0 4 * * *
+            #- SERVER=disasterman
+            #- SSH_PRIVATE_KEY_FILE=/run/secrets/agent_ssh_key
+            #- SSH_KNOWN_HOSTS_FILE=/run/secrets/server_known_hosts
         secrets:
-            - agent_ssh_key
-            - server_known_hosts
+            - server_ssh_pub
+            - agent_ssh_host_key
+            # Legacy push/hybrid migration secrets (remove after migration):
+            #- agent_ssh_key
+            #- server_known_hosts
         volumes:
             - /var/lib/docker/volumes:/volumes:ro
         networks:
