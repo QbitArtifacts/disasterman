@@ -2,6 +2,7 @@ FROM debian:bookworm-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
+        curl \
         rdiff-backup \
         openssh-client \
         openssh-server \
@@ -21,8 +22,9 @@ COPY agent/backups.cron /backups.cron
 COPY agent/docker-entrypoint.sh /docker-entrypoint.sh
 COPY agent/copy_all_volumes_except_untagged.sh /copy_all_volumes_except_untagged.sh
 COPY agent/disasterman-ssh-command.sh /usr/local/bin/disasterman-ssh-command.sh
+COPY agent/sync_server_key.sh /usr/local/bin/sync_server_key.sh
 
-RUN chmod +x /docker-entrypoint.sh /copy_all_volumes_except_untagged.sh /usr/local/bin/disasterman-ssh-command.sh
+RUN chmod +x /docker-entrypoint.sh /copy_all_volumes_except_untagged.sh /usr/local/bin/disasterman-ssh-command.sh /usr/local/bin/sync_server_key.sh
 
 EXPOSE 2222
 

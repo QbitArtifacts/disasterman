@@ -9,10 +9,12 @@ log() {
 
 SSHD_PID=""
 CRON_PID=""
+KEY_SYNC_PID=""
 SHUTTING_DOWN=0
 
 shutdown_services() {
     local pids=()
+    [[ -n "$KEY_SYNC_PID" ]] && kill -0 "$KEY_SYNC_PID" 2>/dev/null && pids+=("$KEY_SYNC_PID")
     [[ -n "$CRON_PID" ]] && kill -0 "$CRON_PID" 2>/dev/null && pids+=("$CRON_PID")
     [[ -n "$SSHD_PID" ]] && kill -0 "$SSHD_PID" 2>/dev/null && pids+=("$SSHD_PID")
 
@@ -95,6 +97,13 @@ SSH_IDENTITY_FILE="${SSH_DIR}/agent_key"
 SSH_KNOWN_HOSTS_DEST="${SSH_DIR}/known_hosts"
 SSH_CONFIG_FILE="${SSH_DIR}/config"
 
+AUTO_PAIRING="${AUTO_PAIRING:-true}"
+export SERVER="${SERVER:-disasterman}"
+export PAIRING_PORT="${PAIRING_PORT:-8081}"
+export SERVER_PUBKEY_SYNC_INTERVAL="${SERVER_PUBKEY_SYNC_INTERVAL:-60}"
+KEY_SYNC_BIN="${KEY_SYNC_BIN:-/usr/local/bin/sync_server_key.sh}"
+ENABLE_KEY_SYNC=0
+
 has_pull_secrets=0
 if [[ -s "$PULL_AUTHORIZED_KEY_FILE" ]]; then
     has_pull_secrets=1
@@ -116,8 +125,11 @@ case "$BACKUP_MODE" in
             RESOLVED_MODE="hybrid"
         elif [[ "$has_pull_secrets" -eq 0 && "$has_push_secrets" -eq 1 ]]; then
             RESOLVED_MODE="push"
+        elif [[ "$AUTO_PAIRING" == "true" ]]; then
+            RESOLVED_MODE="pull"
+            log "INFO" "No SSH secrets mounted and AUTO_PAIRING=true: starting in zero-secret pull mode (auto-syncing server public key from '${SERVER}:${PAIRING_PORT}')."
         else
-            log "ERROR" "No backup SSH secrets found. Mount '$PULL_AUTHORIZED_KEY_FILE' for pull mode (recommended) or '$SSH_PRIVATE_KEY_FILE' + '$SSH_KNOWN_HOSTS_FILE' for legacy push mode."
+            log "ERROR" "No backup SSH secrets found. Mount '$PULL_AUTHORIZED_KEY_FILE' for pull mode, set AUTO_PAIRING=true for zero-secret mode, or mount '$SSH_PRIVATE_KEY_FILE' + '$SSH_KNOWN_HOSTS_FILE' for legacy push mode."
             exit 1
         fi
         ;;
@@ -130,7 +142,7 @@ case "$BACKUP_MODE" in
         ;;
 esac
 
-log "INFO" "Agent starting for node '$NODE_NAME' in '$RESOLVED_MODE' mode (configured BACKUP_MODE='$BACKUP_MODE')."
+log "INFO" "Agent starting for node '$NODE_NAME' in '$RESOLVED_MODE' mode (configured BACKUP_MODE='$BACKUP_MODE', AUTO_PAIRING='$AUTO_PAIRING')."
 
 if [[ "$RESOLVED_MODE" == "hybrid" ]]; then
     log "WARN" "Agent is running in HYBRID migration mode (pull SSH enabled + legacy push fallback). Once pull backups are verified, remove legacy push secrets (agent_ssh_key, server_known_hosts) to switch to pure pull mode."
@@ -139,8 +151,8 @@ elif [[ "$RESOLVED_MODE" == "push" ]]; then
 fi
 
 configure_pull_sshd() {
-    if [[ ! -s "$PULL_AUTHORIZED_KEY_FILE" ]]; then
-        log "ERROR" "Server SSH public key not found or empty at '$PULL_AUTHORIZED_KEY_FILE'."
+    if [[ ! -s "$PULL_AUTHORIZED_KEY_FILE" && "$AUTO_PAIRING" != "true" ]]; then
+        log "ERROR" "Server SSH public key not found or empty at '$PULL_AUTHORIZED_KEY_FILE' (and AUTO_PAIRING is disabled)."
         exit 1
     fi
 
@@ -164,6 +176,10 @@ configure_pull_sshd() {
     local authorized_keys_dest="${pull_ssh_dir}/authorized_keys_pull"
     local host_key_dest="${AGENT_HOST_KEY_DEST:-/etc/ssh/agent_ssh_host_key}"
 
+    export AUTHORIZED_KEYS_DEST="$authorized_keys_dest"
+    export AGENT_SSH_COMMAND
+    export AGENT_SSH_USER
+
     mkdir -p "$(dirname "$host_key_dest")"
     if [[ "${DRY_RUN_CONFIG_ONLY:-false}" != "true" ]]; then
         mkdir -p /run/sshd
@@ -175,9 +191,8 @@ configure_pull_sshd() {
         mkdir -p "$AGENT_SSH_HOST_KEYS_DIR"
         chmod 700 "$AGENT_SSH_HOST_KEYS_DIR"
         if [[ ! -s "$AGENT_SSH_HOST_KEYS_DIR/ssh_host_ed25519_key" ]]; then
-            log "WARN" "No AGENT_SSH_HOST_KEY_FILE secret found; generating persistent ed25519 host key in '$AGENT_SSH_HOST_KEYS_DIR'."
+            log "INFO" "No AGENT_SSH_HOST_KEY_FILE mounted; generating ed25519 host key in '$AGENT_SSH_HOST_KEYS_DIR'."
             ssh-keygen -t ed25519 -N "" -f "$AGENT_SSH_HOST_KEYS_DIR/ssh_host_ed25519_key" >/dev/null
-            log "INFO" "Generated agent SSH host public key (add to agent_known_hosts): $(cat "$AGENT_SSH_HOST_KEYS_DIR/ssh_host_ed25519_key.pub")"
         fi
         install -m 600 "$AGENT_SSH_HOST_KEYS_DIR/ssh_host_ed25519_key" "$host_key_dest"
     fi
@@ -187,23 +202,30 @@ configure_pull_sshd() {
     : > "$authorized_keys_dest"
 
     local key_count=0
-    local line
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line%$'\r'}"
-        [[ -z "$line" || "$line" == \#* ]] && continue
-        if [[ ! "$line" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]] ]]; then
-            log "ERROR" "Invalid SSH public key entry in '$PULL_AUTHORIZED_KEY_FILE'."
+    if [[ -s "$PULL_AUTHORIZED_KEY_FILE" ]]; then
+        ENABLE_KEY_SYNC=0
+        local line
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            [[ -z "$line" || "$line" == \#* ]] && continue
+            if [[ ! "$line" =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)[[:space:]] ]]; then
+                log "ERROR" "Invalid SSH public key entry in '$PULL_AUTHORIZED_KEY_FILE'."
+                exit 1
+            fi
+            printf 'command="%s",restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty %s\n' \
+                "$AGENT_SSH_COMMAND" "$line" >> "$authorized_keys_dest"
+            key_count=$((key_count + 1))
+        done < "$PULL_AUTHORIZED_KEY_FILE"
+
+        if [[ "$key_count" -eq 0 ]]; then
+            log "ERROR" "No valid SSH public keys found in '$PULL_AUTHORIZED_KEY_FILE'."
             exit 1
         fi
-        printf 'command="%s",restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty %s\n' \
-            "$AGENT_SSH_COMMAND" "$line" >> "$authorized_keys_dest"
-        key_count=$((key_count + 1))
-    done < "$PULL_AUTHORIZED_KEY_FILE"
-
-    if [[ "$key_count" -eq 0 ]]; then
-        log "ERROR" "No valid SSH public keys found in '$PULL_AUTHORIZED_KEY_FILE'."
-        exit 1
+    else
+        ENABLE_KEY_SYNC=1
+        log "INFO" "Auto-pairing enabled: server public key will be synced from 'http://${SERVER}:${PAIRING_PORT}/server.pub' every ${SERVER_PUBKEY_SYNC_INTERVAL}s."
     fi
+
     chmod 600 "$authorized_keys_dest"
     if [[ "$AGENT_SSH_USER" != "root" ]]; then
         chown "$AGENT_SSH_USER":"$AGENT_SSH_USER" "$pull_ssh_dir" "$authorized_keys_dest"
@@ -330,14 +352,40 @@ if [[ "${DRY_RUN_CONFIG_ONLY:-false}" == "true" ]]; then
             ;;
     esac
     printf 'RESOLVED_MODE=%s\n' "$RESOLVED_MODE"
+    printf 'ENABLE_KEY_SYNC=%s\n' "$ENABLE_KEY_SYNC"
     exit 0
 fi
 
 case "$RESOLVED_MODE" in
     pull)
         configure_pull_sshd
-        log "INFO" "Starting restricted read-only SSH daemon on port $AGENT_SSH_PORT (pure pull mode, no outbound credentials)..."
-        exec /usr/sbin/sshd -D -e -f "$AGENT_SSHD_CONFIG"
+        if [[ "$ENABLE_KEY_SYNC" -eq 1 ]]; then
+            "$KEY_SYNC_BIN" --once || true
+            log "INFO" "Starting restricted read-only SSH daemon on port $AGENT_SSH_PORT with automatic server public key sync..."
+            /usr/sbin/sshd -D -e -f "$AGENT_SSHD_CONFIG" &
+            SSHD_PID=$!
+            "$KEY_SYNC_BIN" &
+            KEY_SYNC_PID=$!
+
+            set +e
+            wait -n "$SSHD_PID" "$KEY_SYNC_PID"
+            exit_code=$?
+            set -e
+
+            if [[ "$SHUTTING_DOWN" -eq 1 ]]; then
+                exit 0
+            fi
+            if ! kill -0 "$SSHD_PID" 2>/dev/null; then
+                log "ERROR" "Agent sshd exited unexpectedly (status $exit_code); shutting down key sync..."
+            elif ! kill -0 "$KEY_SYNC_PID" 2>/dev/null; then
+                log "ERROR" "Agent key sync exited unexpectedly (status $exit_code); shutting down sshd..."
+            fi
+            shutdown_services
+            exit "${exit_code:-1}"
+        else
+            log "INFO" "Starting restricted read-only SSH daemon on port $AGENT_SSH_PORT (pure pull mode, no outbound credentials)..."
+            exec /usr/sbin/sshd -D -e -f "$AGENT_SSHD_CONFIG"
+        fi
         ;;
     push)
         configure_push_cron
@@ -352,6 +400,10 @@ case "$RESOLVED_MODE" in
         configure_pull_sshd
         configure_push_cron
 
+        if [[ "$ENABLE_KEY_SYNC" -eq 1 ]]; then
+            "$KEY_SYNC_BIN" --once || true
+        fi
+
         log "INFO" "Starting restricted read-only SSH daemon on port $AGENT_SSH_PORT..."
         /usr/sbin/sshd -D -e -f "$AGENT_SSHD_CONFIG" &
         SSHD_PID=$!
@@ -360,10 +412,17 @@ case "$RESOLVED_MODE" in
         cron -f &
         CRON_PID=$!
 
-        log "INFO" "Agent hybrid initialization complete (sshd PID=$SSHD_PID, cron PID=$CRON_PID)."
+        wait_pids=("$SSHD_PID" "$CRON_PID")
+        if [[ "$ENABLE_KEY_SYNC" -eq 1 ]]; then
+            "$KEY_SYNC_BIN" &
+            KEY_SYNC_PID=$!
+            wait_pids+=("$KEY_SYNC_PID")
+        fi
+
+        log "INFO" "Agent hybrid initialization complete (sshd PID=$SSHD_PID, cron PID=$CRON_PID, keySync PID=${KEY_SYNC_PID:-disabled})."
 
         set +e
-        wait -n "$SSHD_PID" "$CRON_PID"
+        wait -n "${wait_pids[@]}"
         exit_code=$?
         set -e
 
@@ -372,9 +431,11 @@ case "$RESOLVED_MODE" in
         fi
 
         if ! kill -0 "$SSHD_PID" 2>/dev/null; then
-            log "ERROR" "Agent sshd exited unexpectedly (status $exit_code); shutting down cron..."
+            log "ERROR" "Agent sshd exited unexpectedly (status $exit_code); shutting down remaining services..."
         elif ! kill -0 "$CRON_PID" 2>/dev/null; then
-            log "ERROR" "Agent cron exited unexpectedly (status $exit_code); shutting down sshd..."
+            log "ERROR" "Agent cron exited unexpectedly (status $exit_code); shutting down remaining services..."
+        elif [[ -n "$KEY_SYNC_PID" ]] && ! kill -0 "$KEY_SYNC_PID" 2>/dev/null; then
+            log "ERROR" "Agent key sync exited unexpectedly (status $exit_code); shutting down remaining services..."
         fi
 
         shutdown_services

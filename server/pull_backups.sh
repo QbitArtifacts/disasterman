@@ -43,9 +43,20 @@ if [[ ! -r "$SERVER_SSH_IDENTITY_FILE" ]]; then
     exit 1
 fi
 
-if [[ ! -r "$AGENT_KNOWN_HOSTS_DEST" ]]; then
-    log "ERROR" "Agent known_hosts file '$AGENT_KNOWN_HOSTS_DEST' is missing or unreadable."
-    exit 1
+AGENT_STRICT_HOST_KEY_CHECKING="${AGENT_STRICT_HOST_KEY_CHECKING:-auto}"
+if [[ "$AGENT_STRICT_HOST_KEY_CHECKING" == "auto" ]]; then
+    if [[ -n "$AGENT_KNOWN_HOSTS_DEST" && -r "$AGENT_KNOWN_HOSTS_DEST" ]]; then
+        AGENT_STRICT_HOST_KEY_CHECKING="yes"
+    else
+        AGENT_STRICT_HOST_KEY_CHECKING="no"
+    fi
+fi
+
+if [[ "$AGENT_STRICT_HOST_KEY_CHECKING" == "yes" ]]; then
+    if [[ -z "$AGENT_KNOWN_HOSTS_DEST" || ! -r "$AGENT_KNOWN_HOSTS_DEST" ]]; then
+        log "ERROR" "Agent known_hosts file '$AGENT_KNOWN_HOSTS_DEST' is missing or unreadable while strict host key checking is enabled."
+        exit 1
+    fi
 fi
 
 mkdir -p "$(dirname "$PULL_LOCK_FILE")" "$NODE_LOCK_DIR"
@@ -89,16 +100,27 @@ SSH_COMMON_OPTS=(
     -l "$AGENT_SSH_USER"
     -i "$SERVER_SSH_IDENTITY_FILE"
     -o BatchMode=yes
-    -o StrictHostKeyChecking=yes
-    -o "HostKeyAlias=${AGENT_HOST_KEY_ALIAS}"
-    -o "UserKnownHostsFile=${AGENT_KNOWN_HOSTS_DEST}"
     -o IdentitiesOnly=yes
     -o "ConnectTimeout=${SSH_CONNECT_TIMEOUT}"
     -o ServerAliveInterval=30
     -o ServerAliveCountMax=3
 )
 
-REMOTE_SCHEMA="${SSH_BIN} -C -p ${AGENT_SSH_PORT} -l ${AGENT_SSH_USER} -i ${SERVER_SSH_IDENTITY_FILE} -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlias=${AGENT_HOST_KEY_ALIAS} -o UserKnownHostsFile=${AGENT_KNOWN_HOSTS_DEST} -o IdentitiesOnly=yes -o ConnectTimeout=${SSH_CONNECT_TIMEOUT} -o ServerAliveInterval=30 -o ServerAliveCountMax=3 %s rdiff-backup --server"
+if [[ "$AGENT_STRICT_HOST_KEY_CHECKING" == "yes" ]]; then
+    SSH_COMMON_OPTS+=(
+        -o StrictHostKeyChecking=yes
+        -o "HostKeyAlias=${AGENT_HOST_KEY_ALIAS}"
+        -o "UserKnownHostsFile=${AGENT_KNOWN_HOSTS_DEST}"
+    )
+    REMOTE_SCHEMA="${SSH_BIN} -C -p ${AGENT_SSH_PORT} -l ${AGENT_SSH_USER} -i ${SERVER_SSH_IDENTITY_FILE} -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlias=${AGENT_HOST_KEY_ALIAS} -o UserKnownHostsFile=${AGENT_KNOWN_HOSTS_DEST} -o IdentitiesOnly=yes -o ConnectTimeout=${SSH_CONNECT_TIMEOUT} -o ServerAliveInterval=30 -o ServerAliveCountMax=3 %s rdiff-backup --server"
+else
+    SSH_COMMON_OPTS+=(
+        -o StrictHostKeyChecking=no
+        -o UserKnownHostsFile=/dev/null
+        -o LogLevel=ERROR
+    )
+    REMOTE_SCHEMA="${SSH_BIN} -C -p ${AGENT_SSH_PORT} -l ${AGENT_SSH_USER} -i ${SERVER_SSH_IDENTITY_FILE} -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o IdentitiesOnly=yes -o ConnectTimeout=${SSH_CONNECT_TIMEOUT} -o ServerAliveInterval=30 -o ServerAliveCountMax=3 %s rdiff-backup --server"
+fi
 
 declare -A seen_nodes=()
 succeeded_count=0

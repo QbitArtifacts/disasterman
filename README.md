@@ -20,9 +20,17 @@ pulls incremental backups from each node over an encrypted overlay network and S
   (`/usr/local/bin/disasterman-ssh-command.sh`) that allows only `node-info` metadata and
   `rdiff-backup --server --restrict-read-only /volumes`. All shell access, SFTP, and forwarding are
   disabled.
-- **Strict host-key verification with dynamic Swarm IPs:** The server verifies every discovered
-  replica IP against `agent_known_hosts` using `StrictHostKeyChecking=yes` and OpenSSH
-  `HostKeyAlias=disasterman-agent`.
+- **Zero-secret auto-pairing by default (`AUTO_PAIRING=true`):** No Docker Swarm secrets are required
+  to deploy. On first boot the server generates its own unique ed25519 SSH keypair inside its
+  persistent volume and serves only its **public** key on internal port `8081` (not published;
+  reachable only inside the encrypted `backups` overlay network, optionally protected with
+  `CLUSTER_TOKEN`). Agents periodically sync that public key (`SERVER_PUBKEY_SYNC_INTERVAL=60`),
+  so **moving or recreating the server node automatically re-pairs all running agents** without
+  restarting them, and **reinstalling or recreating a worker node with the same hostname**
+  reconnects and continues its `/backups/<NODE_NAME>` history seamlessly.
+- **Optional strict Docker secrets mode (`AUTO_PAIRING=false`):** If you mount `server_ssh_key`,
+  `server_ssh_pub`, `agent_ssh_host_key`, and `agent_known_hosts`, DisasterMan automatically uses
+  them with `StrictHostKeyChecking=yes` and `HostKeyAlias=disasterman-agent`.
 - **Preserved backup layout:** Backups are stored under `/backups/<NODE_NAME>` with anonymous
   64-hex-character Docker volumes excluded, maintaining full incremental history compatibility with
   existing `rdiff-backup` repositories and `rdiffweb`.
@@ -39,7 +47,7 @@ Do not deploy this stack with `docker-compose`. DisasterMan backs up all named v
 Running both the server and the agent on the same host with `docker-compose` would back up the
 `backups` volume recursively and fill the disk.
 
-# Prerequisites & Fresh Installation (Pull Mode)
+# Quick Start (Zero-Secret Pull Mode — Recommended)
 
 ## 1. Label the backup server node
 Label the Swarm node that will host the backup server so the agent is never scheduled on it:
@@ -47,9 +55,31 @@ Label the Swarm node that will host the backup server so the agent is never sche
 docker node update --label-add backups=server <server-node-name>
 ```
 
-## 2. Generate runtime SSH keys and Docker Swarm secrets
-No private keys, host keys, or default passwords are included in the Docker images.
-Generate dedicated keys outside the repository and store them as Docker Swarm secrets:
+## 2. Deploy the stack (no secrets required)
+```bash
+git clone https://github.com/QbitArtifacts/disasterman
+cd disasterman
+# Optionally set ADMIN_PASSWORD (and CLUSTER_TOKEN) in stack.yml
+docker stack deploy -c stack.yml disasterman
+```
+
+If `ADMIN_PASSWORD` is left unset, DisasterMan generates a strong random password on first boot,
+saves it in `/etc/rdiffweb/.admin_password` (persisted in the `web` volume), and prints it once in
+the server container logs (`docker service logs disasterman_disasterman`).
+
+### Resilient to node reinstalls and server relocation
+- **Worker node disappears / Docker reinstalled with the same hostname:** The new agent generates a
+  fresh SSH host key, fetches the server's public key automatically, and the server continues
+  incremental backups into `/backups/<NODE_NAME>` over the encrypted Swarm overlay network.
+- **Server node moved to another host (or recreated with a new volume):** The new server generates a
+  new SSH keypair and serves its new public key on internal port `8081`; all running agents detect
+  the change within `SERVER_PUBKEY_SYNC_INTERVAL` seconds (default `60s`) and atomically update
+  their `authorized_keys_pull` without manual restarts.
+
+## Optional: Hardened Mode with Docker Swarm Secrets (`AUTO_PAIRING=false`)
+If you prefer pinned static keys and strict SSH host-key checking instead of automatic pairing,
+generate dedicated keys outside the repository, store them as Docker Swarm secrets, mount them in
+`stack.yml`, and set `AUTO_PAIRING=false`:
 
 ```bash
 # Create a temporary working directory with restricted permissions

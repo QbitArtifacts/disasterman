@@ -4,11 +4,16 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP_DIR="$(mktemp -d /tmp/disasterman-test.XXXXXX)"
 SSHD_TEST_PID=""
+PAIRING_TEST_PID=""
 
 cleanup() {
     if [[ -n "$SSHD_TEST_PID" ]] && kill -0 "$SSHD_TEST_PID" 2>/dev/null; then
         kill "$SSHD_TEST_PID" 2>/dev/null || true
         wait "$SSHD_TEST_PID" 2>/dev/null || true
+    fi
+    if [[ -n "$PAIRING_TEST_PID" ]] && kill -0 "$PAIRING_TEST_PID" 2>/dev/null; then
+        kill "$PAIRING_TEST_PID" 2>/dev/null || true
+        wait "$PAIRING_TEST_PID" 2>/dev/null || true
     fi
     rm -rf "$TMP_DIR"
 }
@@ -28,11 +33,12 @@ for script in \
     "$REPO_ROOT/agent/docker-entrypoint.sh" \
     "$REPO_ROOT/agent/copy_all_volumes_except_untagged.sh" \
     "$REPO_ROOT/agent/disasterman-ssh-command.sh" \
+    "$REPO_ROOT/agent/sync_server_key.sh" \
     "$REPO_ROOT/server/docker-entrypoint.sh" \
     "$REPO_ROOT/server/pull_backups.sh"; do
     bash -n "$script" || fail "bash -n failed for $script"
 done
-python3 -m py_compile "$REPO_ROOT/server/pull_scheduler.py"
+python3 -m py_compile "$REPO_ROOT/server/pull_scheduler.py" "$REPO_ROOT/server/pairing_server.py"
 pass "All shell and Python scripts pass syntax validation"
 
 echo "=== 2. Pull scheduler unit tests ==="
@@ -141,6 +147,7 @@ run_agent_dry() {
     PULL_SSH_DIR="$mode_dir/pull_ssh" \
     SSH_DIR="$mode_dir/push_ssh" \
     AGENT_HOST_KEY_DEST="$mode_dir/agent_host_key" \
+    AGENT_SSH_HOST_KEYS_DIR="$mode_dir/agent_host_keys" \
     AGENT_PULL_ENV_FILE="$mode_dir/agent-pull.env" \
     AGENT_SSHD_CONFIG="$mode_dir/sshd_config" \
     CRON_TEMPLATE="$REPO_ROOT/agent/backups.cron" \
@@ -185,14 +192,26 @@ grep -qx "RESOLVED_MODE=push" <<< "$out" || fail "Agent auto should resolve to p
 [[ ! -f "$TMP_DIR/a_push/sshd_config" ]] || fail "Legacy push agent should not configure pull sshd"
 pass "Agent auto-detects legacy push mode"
 
-# 5d. Agent missing secrets fails
+# 5d. Agent missing secrets fails when AUTO_PAIRING=false
 if run_agent_dry "$TMP_DIR/a_none" \
+    AUTO_PAIRING=false \
     PULL_AUTHORIZED_KEY_FILE="$TMP_DIR/nonexistent" \
     SSH_PRIVATE_KEY_FILE="$TMP_DIR/nonexistent" \
     SSH_KNOWN_HOSTS_FILE="$TMP_DIR/nonexistent" >/dev/null 2>&1; then
-    fail "Agent with no secrets must fail"
+    fail "Agent with no secrets and AUTO_PAIRING=false must fail"
 fi
-pass "Agent fails clearly when no secrets are mounted"
+pass "Agent fails clearly when no secrets are mounted and AUTO_PAIRING=false"
+
+# 5d-2. Agent zero-secret auto-pairing mode succeeds and enables key sync
+out="$(run_agent_dry "$TMP_DIR/a_autopair" \
+    PULL_AUTHORIZED_KEY_FILE="$TMP_DIR/nonexistent" \
+    AGENT_SSH_HOST_KEY_FILE="$TMP_DIR/nonexistent" \
+    SSH_PRIVATE_KEY_FILE="$TMP_DIR/nonexistent" \
+    SSH_KNOWN_HOSTS_FILE="$TMP_DIR/nonexistent" 2>&1)"
+grep -qx "RESOLVED_MODE=pull" <<< "$out" || fail "Zero-secret agent should resolve to pull: $out"
+grep -qx "ENABLE_KEY_SYNC=1" <<< "$out" || fail "Zero-secret agent must enable server public key sync: $out"
+[[ -s "$TMP_DIR/a_autopair/agent_host_key" ]] || fail "Zero-secret agent should auto-generate SSH host key"
+pass "Agent zero-secret auto-pairing resolves to pull, generates host key, and enables key sync"
 
 run_server_dry() {
     local mode_dir="$1"
@@ -247,14 +266,43 @@ grep -qx "ENABLE_PULL=0" <<< "$out" || fail "Server push mode must not enable pu
 grep -qx "ENABLE_LEGACY_SSHD=1" <<< "$out" || fail "Server push mode must enable legacy sshd"
 pass "Server auto-detects legacy push mode"
 
-# 5h. Server missing secrets fails
+# 5h. Server missing secrets fails when AUTO_PAIRING=false
 if run_server_dry "$TMP_DIR/s_none" \
+    AUTO_PAIRING=false \
     SERVER_SSH_KEY_FILE="$TMP_DIR/nonexistent" \
     AGENT_KNOWN_HOSTS_FILE="$TMP_DIR/nonexistent" \
     SSH_AUTHORIZED_KEY_FILE="$TMP_DIR/nonexistent" >/dev/null 2>&1; then
-    fail "Server with no secrets must fail"
+    fail "Server with no secrets and AUTO_PAIRING=false must fail"
 fi
-pass "Server fails clearly when no secrets are mounted"
+pass "Server fails clearly when no secrets are mounted and AUTO_PAIRING=false"
+
+# 5h-2. Server zero-secret auto-pairing succeeds (auto-generates SSH keypair + admin password)
+out="$(run_server_dry "$TMP_DIR/s_autopair" \
+    ADMIN_PASSWORD="" \
+    ADMIN_PASSWORD_FILE="$TMP_DIR/nonexistent" \
+    SERVER_SSH_KEY_FILE="$TMP_DIR/nonexistent" \
+    AGENT_KNOWN_HOSTS_FILE="$TMP_DIR/nonexistent" \
+    SSH_AUTHORIZED_KEY_FILE="$TMP_DIR/nonexistent" 2>&1)"
+grep -qx "RESOLVED_MODE=pull" <<< "$out" || fail "Zero-secret server should resolve to pull: $out"
+grep -qx "ENABLE_PULL=1" <<< "$out" || fail "Zero-secret server must enable pull"
+grep -qx "ENABLE_LEGACY_SSHD=0" <<< "$out" || fail "Zero-secret server must disable legacy incoming sshd"
+grep -qx "ENABLE_PAIRING_SERVER=1" <<< "$out" || fail "Zero-secret server must enable internal pairing server"
+grep -qx "AGENT_STRICT_HOST_KEY_CHECKING=no" <<< "$out" || fail "Zero-secret server should allow recreated agent host keys over encrypted overlay"
+[[ -s "$TMP_DIR/s_autopair/rdw/.admin_password" ]] || fail "Zero-secret server should persist auto-generated admin password"
+[[ -s "$TMP_DIR/s_autopair/rdw/ssh/id_ed25519" ]] || fail "Zero-secret server should persist auto-generated SSH private key"
+[[ -s "$TMP_DIR/s_autopair/rdw/ssh/id_ed25519.pub" ]] || fail "Zero-secret server should persist auto-generated SSH public key"
+# Re-running with same volume must keep the same generated admin password and SSH key
+pw_before="$(cat "$TMP_DIR/s_autopair/rdw/.admin_password")"
+key_before="$(cat "$TMP_DIR/s_autopair/rdw/ssh/id_ed25519.pub")"
+run_server_dry "$TMP_DIR/s_autopair" \
+    ADMIN_PASSWORD="" \
+    ADMIN_PASSWORD_FILE="$TMP_DIR/nonexistent" \
+    SERVER_SSH_KEY_FILE="$TMP_DIR/nonexistent" \
+    AGENT_KNOWN_HOSTS_FILE="$TMP_DIR/nonexistent" \
+    SSH_AUTHORIZED_KEY_FILE="$TMP_DIR/nonexistent" >/dev/null 2>&1
+assert_eq "$pw_before" "$(cat "$TMP_DIR/s_autopair/rdw/.admin_password")" "Auto-generated admin password must persist across restarts"
+assert_eq "$key_before" "$(cat "$TMP_DIR/s_autopair/rdw/ssh/id_ed25519.pub")" "Auto-generated server SSH key must persist across restarts"
+pass "Server zero-secret auto-pairing persists generated SSH keypair and admin password across restarts"
 
 echo "=== 6. Hybrid push deduplication test ==="
 PUSH_CALLED_FILE="$TMP_DIR/push-called"
@@ -443,5 +491,74 @@ if grep -E '^[[:space:]]+-[[:space:]]+(server_ssh_key|agent_ssh_key)$' <<< "$age
     fail "stack.yml agent service must not mount server_ssh_key or legacy agent_ssh_key"
 fi
 pass "stack.yml uses encrypted overlay network, stable NODE_NAME, and zero server credentials on agents"
+
+echo "=== 9. Zero-secret auto-pairing, server relocation & node reinstall tests ==="
+PAIRING_PORT_TEST="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
+PAIRING_PUB_FILE="$TMP_DIR/pairing_server.pub"
+cp "$TMP_DIR/keys/server_ssh_key.pub" "$PAIRING_PUB_FILE"
+
+PAIRING_BIND_HOST="127.0.0.1" \
+PAIRING_PORT="$PAIRING_PORT_TEST" \
+SERVER_SSH_PUB_FILE="$PAIRING_PUB_FILE" \
+CLUSTER_TOKEN="test-swarm-token-123" \
+python3 "$REPO_ROOT/server/pairing_server.py" >"$TMP_DIR/pairing.log" 2>&1 &
+PAIRING_TEST_PID=$!
+
+for _ in $(seq 1 30); do
+    if curl -fsS "http://127.0.0.1:${PAIRING_PORT_TEST}/health" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.1
+done
+
+SYNC_AUTH_DEST="$TMP_DIR/synced_authorized_keys_pull"
+
+# 9a. Wrong or missing CLUSTER_TOKEN must be rejected
+if PAIRING_URL="http://127.0.0.1:${PAIRING_PORT_TEST}/server.pub" \
+    AUTHORIZED_KEYS_DEST="$SYNC_AUTH_DEST" \
+    AGENT_SSH_USER="$CURR_USER" \
+    CLUSTER_TOKEN="wrong-token" \
+    bash "$REPO_ROOT/agent/sync_server_key.sh" --once >/dev/null 2>&1; then
+    fail "sync_server_key.sh must fail when CLUSTER_TOKEN is wrong"
+fi
+[[ ! -s "$SYNC_AUTH_DEST" ]] || fail "authorized_keys should not be written on auth failure"
+
+# 9b. Valid CLUSTER_TOKEN downloads public key and writes forced read-only command
+PAIRING_URL="http://127.0.0.1:${PAIRING_PORT_TEST}/server.pub" \
+AUTHORIZED_KEYS_DEST="$SYNC_AUTH_DEST" \
+AGENT_SSH_USER="$CURR_USER" \
+CLUSTER_TOKEN="test-swarm-token-123" \
+bash "$REPO_ROOT/agent/sync_server_key.sh" --once
+grep -Fq "$(cat "$TMP_DIR/keys/server_ssh_key.pub")" "$SYNC_AUTH_DEST" || fail "Synced authorized_keys missing initial server pubkey"
+grep -Fq 'restrict,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty' "$SYNC_AUTH_DEST" || fail "Synced authorized_keys missing SSH restrictions"
+
+# 9c. Server node moved/recreated with a brand-new SSH keypair -> agent auto-rotates authorized_keys
+ssh-keygen -t ed25519 -N "" -f "$TMP_DIR/keys/new_server_ssh_key" >/dev/null
+cp "$TMP_DIR/keys/new_server_ssh_key.pub" "$PAIRING_PUB_FILE"
+
+PAIRING_URL="http://127.0.0.1:${PAIRING_PORT_TEST}/server.pub" \
+AUTHORIZED_KEYS_DEST="$SYNC_AUTH_DEST" \
+AGENT_SSH_USER="$CURR_USER" \
+CLUSTER_TOKEN="test-swarm-token-123" \
+bash "$REPO_ROOT/agent/sync_server_key.sh" --once
+grep -Fq "$(cat "$TMP_DIR/keys/new_server_ssh_key.pub")" "$SYNC_AUTH_DEST" || fail "Synced authorized_keys did not rotate to new server pubkey after server relocation"
+if grep -Fq "$(cat "$TMP_DIR/keys/server_ssh_key.pub")" "$SYNC_AUTH_DEST"; then
+    fail "Old server pubkey should be replaced after server relocation"
+fi
+pass "Auto-pairing protects /server.pub with optional CLUSTER_TOKEN and rotates keys automatically when server node moves"
+
+# 9d. Reinstalled worker node (new ephemeral host key, no known_hosts) succeeds in zero-secret mode
+BACKUPS_DIR="$BACKUPS_DEST" \
+PULL_LOCK_FILE="$TMP_DIR/pull-nosecret.lock" \
+NODE_LOCK_DIR="$TMP_DIR" \
+SERVER_SSH_IDENTITY_FILE="$TMP_DIR/keys/server_ssh_key" \
+AGENT_KNOWN_HOSTS_DEST="" \
+AGENT_STRICT_HOST_KEY_CHECKING="no" \
+AGENT_TARGETS="127.0.0.1" \
+AGENT_SSH_PORT="$TEST_PORT" \
+AGENT_SSH_USER="$CURR_USER" \
+RDIFF_BACKUP_BIN="$MOCK_PULL_RDIFF" \
+bash "$REPO_ROOT/server/pull_backups.sh"
+pass "Zero-secret pull_backups.sh reconnects seamlessly to reinstalled/recreated worker nodes with new host keys"
 
 echo "ALL TESTS PASSED!"
