@@ -1,14 +1,25 @@
-from debian
-run apt update && apt install -y gettext-base wget curl sqlite3 rdiff-backup openssh-server python3-pip python3-ldap
-run pip3 install rdiffweb==1.1.0
+FROM debian:bullseye-slim
 
-run mkdir /run/sshd
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        gettext-base \
+        wget \
+        curl \
+        sqlite3 \
+        rdiff-backup \
+        openssh-server \
+        python3-pip \
+        python3-ldap \
+    && rm -rf /var/lib/apt/lists/* \
+    && rm -f /etc/ssh/ssh_host_*
 
-copy server/agent.pub /root/.ssh/authorized_keys
-copy server/rdw.conf.dist /
+RUN pip3 install --no-cache-dir rdiffweb==1.1.0
 
-copy server/docker-entrypoint.sh /
-run chmod +x /docker-entrypoint.sh
+RUN mkdir -p /run/sshd /root/.ssh /etc/ssh/host_keys \
+    && chmod 700 /root/.ssh /etc/ssh/host_keys
 
-cmd ["/docker-entrypoint.sh"]
+COPY server/rdw.conf.dist /rdw.conf.dist
+COPY server/docker-entrypoint.sh /docker-entrypoint.sh
+RUN chmod +x /docker-entrypoint.sh
 
+CMD ["/docker-entrypoint.sh"]

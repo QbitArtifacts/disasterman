@@ -1,6 +1,6 @@
-
 ################# AGENT CRON FILE ###################
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-# Do a incremental backup every minute
-$CRON_SCHEDULE root SERVER=$SERVER /copy_all_volumes_except_untagged.sh
-
+# Scheduled incremental backup
+$CRON_SCHEDULE root SERVER="$SERVER" /copy_all_volumes_except_untagged.sh >> /proc/1/fd/1 2>> /proc/1/fd/2

@@ -3,38 +3,76 @@ version: '3.7'
 volumes:
     backups:
     web:
+    ssh_host_keys:
+
 networks:
     backups:
 
+secrets:
+    admin_password:
+        external: true
+        name: disasterman_admin_password
+    agent_ssh_key:
+        external: true
+        name: disasterman_agent_ssh_key
+    agent_ssh_pub:
+        external: true
+        name: disasterman_agent_ssh_pub
+    server_known_hosts:
+        external: true
+        name: disasterman_server_known_hosts
+    server_ssh_host_key:
+        external: true
+        name: disasterman_server_ssh_host_key
+    # Optional: uncomment if using authenticated SMTP
+    #smtp_password:
+    #    external: true
+    #    name: disasterman_smtp_password
+
 services:
     disasterman:
-        image: qbitartifacts/disasterman:master
+        image: qbitartifacts/disasterman:${DISASTERMAN_VERSION:-1.0.0}
         environment:
             - HEADER_NAME=DisasterMan
-            - ADMIN_PASSWORD=admin123
-            #- SMTP_SERVER=smtp.gmail.com
+            - ADMIN_PASSWORD_FILE=/run/secrets/admin_password
+            - SSH_AUTHORIZED_KEY_FILE=/run/secrets/agent_ssh_pub
+            - SSH_HOST_KEY_FILE=/run/secrets/server_ssh_host_key
+            #- SMTP_HOST=smtp.example.com
             #- SMTP_ENCRYPTION=starttls
+            #- SMTP_FROM=disasterman@example.com
             #- SMTP_USERNAME=myuser@example.com
-            #- SMTP_PASSWORD=mypassword
+            #- SMTP_PASSWORD_FILE=/run/secrets/smtp_password
+        secrets:
+            - admin_password
+            - agent_ssh_pub
+            - server_ssh_host_key
+            #- smtp_password
         ports:
             - 8080:8080
         volumes:
             - backups:/backups
             - web:/etc/rdiffweb
+            - ssh_host_keys:/etc/ssh/host_keys
         networks:
             - backups
         deploy:
             placement:
                 constraints:
                     - node.labels.backups == server
+
     agent:
-        image: qbitartifacts/disasterman-agent:master
+        image: qbitartifacts/disasterman-agent:${DISASTERMAN_VERSION:-1.0.0}
         environment:
-            # scheduled everyday at 4:00AM
+            # Scheduled every day at 04:00 UTC
             - CRON_SCHEDULE=0 4 * * *
             - SERVER=disasterman
+            - SSH_PRIVATE_KEY_FILE=/run/secrets/agent_ssh_key
+            - SSH_KNOWN_HOSTS_FILE=/run/secrets/server_known_hosts
+        secrets:
+            - agent_ssh_key
+            - server_known_hosts
         volumes:
-            - /var/lib/docker/volumes:/volumes
+            - /var/lib/docker/volumes:/volumes:ro
         networks:
             - backups
         deploy:

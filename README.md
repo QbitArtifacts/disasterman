@@ -1,78 +1,192 @@
 # DisasterMan
-Backup and recovery manager tool for docker swarm powered by 
-[rdiff-backup](https://www.nongnu.org/rdiff-backup/) to do the copies and a nice
-UI using [rdiffweb](https://github.com/ikus060/rdiffweb) to see and restore the backups.
+Backup and recovery manager tool for Docker Swarm powered by
+[rdiff-backup](https://www.nongnu.org/rdiff-backup/) for incremental copies and
+[rdiffweb](https://github.com/ikus060/rdiffweb) for browsing and restoring backups.
 
-The system launches an _agent_ container in every node (mode global) and one _server_
-container which stores all copies. The system copies all named volumes (WARNING: it 
-excludes non-named ones!) from every node using `rdiff-backup`.  The copy process
-is automatic every 5 minutes.
+The system runs one _agent_ container on every worker/client node (`mode: global`) and one
+_server_ container that stores all backups. Each agent mounts `/var/lib/docker/volumes` in
+read-only mode (`:ro`) and backs up all named Docker volumes (anonymous 64-hex-character
+volumes are excluded) to the server over SSH with strict host-key verification. By default,
+backups run once per day at `04:00 UTC` (`0 4 * * *`).
 
-The _server_ container also has a nice UI available in port 8080. For more info about
-the UI check the project [rdiffweb](https://github.com/ikus060/rdiffweb).
+The _server_ container exposes the rdiffweb UI on port `8080`.
 
 # For Docker Swarm
-This project is developed to use with docker swarm mode, it is not tested with other
-orchestators.
+This project is designed for Docker Swarm mode and is not supported on other orchestrators.
 
 # NOT for `docker-compose`
-Do not execute this stack with `docker-compose`, so it is designed to copy all volumes
-from each node except the server (where agent is deployed) to the node where the server
-is deployed.
+Do not deploy this stack with `docker-compose`. DisasterMan backs up all named volumes in
+`/var/lib/docker/volumes` from every node where the agent runs to the node running the server.
+Running both the server and the agent on the same host with `docker-compose` would back up the
+`backups` volume recursively and fill the disk.
 
-Because `docker-compose` runs all containers in the same machine (same node) and this tool
-takes all volumes in `/var/lib/docker/volumes` for the backup, the tool will back up the 
-backups volume too, so it will fill the disk very quickly with backups of backups recursively.
+# Prerequisites & Installation
 
-# Installation
-Modify `stack.yml` according with your neededs using the options section and deploy the stack.
+## 1. Label the backup server node
+Label the Swarm node that will host the backup server so the agent is never scheduled on it:
+```bash
+docker node update --label-add backups=server <server-node-name>
 ```
+
+## 2. Generate runtime SSH keys and Docker Swarm secrets
+No private keys, host keys, or default passwords are included in the repository or Docker images.
+Generate dedicated keys outside the repository and store them as Docker Swarm secrets:
+
+```bash
+# Create a temporary working directory with restricted permissions
+TMP_KEYS="$(mktemp -d)"
+chmod 700 "$TMP_KEYS"
+
+# 1. Agent SSH keypair (used by agents to push backups to the server)
+ssh-keygen -t ed25519 -N "" -C "disasterman-agent" -f "$TMP_KEYS/agent_ssh_key"
+
+# 2. Server SSH host keypair (identifies the server to agents)
+ssh-keygen -t ed25519 -N "" -C "disasterman-server" -f "$TMP_KEYS/server_ssh_host_key"
+
+# 3. Build server_known_hosts using the Swarm service name ("disasterman")
+printf 'disasterman %s\n' "$(cat "$TMP_KEYS/server_ssh_host_key.pub")" > "$TMP_KEYS/server_known_hosts"
+
+# 4. Create Docker Swarm secrets
+docker secret create disasterman_agent_ssh_key "$TMP_KEYS/agent_ssh_key"
+docker secret create disasterman_agent_ssh_pub "$TMP_KEYS/agent_ssh_key.pub"
+docker secret create disasterman_server_ssh_host_key "$TMP_KEYS/server_ssh_host_key"
+docker secret create disasterman_server_known_hosts "$TMP_KEYS/server_known_hosts"
+
+# 5. Create a strong admin password secret (enter password without trailing newline)
+printf '%s' 'REPLACE_WITH_STRONG_PASSWORD' | docker secret create disasterman_admin_password -
+
+# Optional: create SMTP password secret if email notifications are enabled
+# printf '%s' 'REPLACE_WITH_SMTP_PASSWORD' | docker secret create disasterman_smtp_password -
+
+# 6. Remove temporary key files from disk
+rm -rf "$TMP_KEYS"
+```
+
+## 3. Build or pin release images
+`stack.yml` pins image tags via `${DISASTERMAN_VERSION:-1.0.0}` rather than `:master` or `:latest`.
+If building locally or pushing to your registry, tag both images with an explicit version:
+
+```bash
+export DISASTERMAN_VERSION=1.0.0
+docker build -f server/Dockerfile -t qbitartifacts/disasterman:${DISASTERMAN_VERSION} .
+docker build -f agent/Dockerfile -t qbitartifacts/disasterman-agent:${DISASTERMAN_VERSION} .
+```
+
+## 4. Deploy the stack
+```bash
 git clone https://github.com/QbitArtifacts/disasterman
 cd disasterman
-# edit stack.yml ...
-docker stack deploy -f stack.yml
+# Review and adjust stack.yml as needed
+docker stack deploy -c stack.yml disasterman
 ```
 
 # Options
-Options are passed via environment variables and [node labels](https://docs.docker.com/engine/swarm/manage-nodes/):
+Options are passed via environment variables, Docker Swarm secrets, and
+[node labels](https://docs.docker.com/engine/swarm/manage-nodes/).
+
 ## Node labels
-Node labelling is useful for avoid to backup the backup server inside itself,
-in the example configuration in `stack.yml`, the server is deployed in a node with
-label `backups == server` and the agents in **every other** nodes using `backups != server`
-constraint. 
+In `stack.yml`, the server is constrained to `node.labels.backups == server` and the agents
+run globally on all other nodes (`node.labels.backups != server`).
 
-So the _backup server_ node must be labelled with `backups: server`.
+## Environment Variables
 
-## Environment VARS
 ### Agent
-* `CRON_SCHEDULE` cron-like schedule for node backups,
-default is `*/5 * * * *` (every 5 minutes).
+* `SERVER` — Hostname or Swarm service name of the backup server (default: `disasterman`).
+* `CRON_SCHEDULE` — Standard 5-field cron schedule for backups (default: `0 4 * * *`, daily at 04:00 UTC).
+* `SSH_PRIVATE_KEY_FILE` — Path to the runtime SSH private key (default: `/run/secrets/agent_ssh_key`).
+* `SSH_KNOWN_HOSTS_FILE` — Path to the server `known_hosts` file for strict host-key verification (default: `/run/secrets/server_known_hosts`).
+* `RUN_INITIAL_BACKUP` — Run an initial backup on container startup before starting cron (default: `true`).
+* `NODE_NAME` — Override the directory name under `/backups` for this node (default: container hostname).
 
 ### Server
-* `HEADER_NAME` header name shown at top left of the UI.
-* `ADMIN_PASSWORD` password for user `admin` to login.
-* `SMTP_SERVER` mail server used for notifications.
-* `SMTP_ENCRYPTION` type of authentication for the server.
-* `SMTP_USERNAME` username for the mailing user.
-* `SMTP_PASSWORD` password for the mailing user.
+* `HEADER_NAME` — Header title shown in the rdiffweb UI (default: `DisasterMan`).
+* `ADMIN_PASSWORD_FILE` — Path to the file/secret containing the `admin` user password (default: `/run/secrets/admin_password`). `ADMIN_PASSWORD` is also accepted as a fallback, but secrets are strongly recommended.
+* `SSH_AUTHORIZED_KEY_FILE` — Path to the agent SSH public key(s) (default: `/run/secrets/agent_ssh_pub`).
+* `SSH_HOST_KEY_FILE` — Path to the server SSH private host key (default: `/run/secrets/server_ssh_host_key`). If omitted, a persistent key is generated in `SSH_HOST_KEYS_DIR` (`/etc/ssh/host_keys`).
+* `SSH_ALLOW_RESTORE` — By default (`false`), agent SSH keys are restricted with `rdiff-backup --server --restrict-update-only /backups` so agents can push backups but cannot read or overwrite other nodes' backups. Set to `true` only if you need remote CLI restores over the agent key (`--restrict /backups`).
+* `SMTP_HOST` — SMTP server hostname used for notifications.
+* `SMTP_ENCRYPTION` — SMTP encryption mode (`ssl`, `starttls`, or empty for none).
+* `SMTP_FROM` — Sender email address (`From:`) for notifications.
+* `SMTP_USERNAME` — Username for SMTP authentication.
+* `SMTP_PASSWORD_FILE` — Path to the secret containing the SMTP password (default: `/run/secrets/smtp_password`). `SMTP_PASSWORD` is also accepted as a fallback.
 
-# Backup process
-The backup process is fully automatic.
+# Backup Process
+On startup, each agent loads its SSH private key and server `known_hosts` from runtime secrets,
+runs an initial backup (unless `RUN_INITIAL_BACKUP=false`), and installs the cron job defined by
+`CRON_SCHEDULE` (default: `0 4 * * *`).
 
-Every minute every _agent_ container makes an incremental copy of its node's
-`/var/lib/docker/volumes` against the _server_ container. At the first execution,
-the _agent_ makes a full backup against server before starting the scheduler,
-it may take some time depending of the data to back up.
+- Source volumes are mounted read-only (`/var/lib/docker/volumes:/volumes:ro`).
+- Overlapping runs are prevented with `flock` (`/var/lock/disasterman-backup.lock`).
+- Temporary exclude files are created with `mktemp` and always removed on exit via `trap`.
+- Cron output and errors are streamed to container stdout/stderr (`docker service logs disasterman_agent`).
+- SSH enforces `StrictHostKeyChecking=yes` and `BatchMode=yes`, and the server restricts `sshd` to `PermitRootLogin forced-commands-only` with no password authentication or forwarding.
 
-# Restore process
+# Restore Process
+
 ## Web Interface
-To see and restore files with the Web interface, you must go to `<server-ip>:8080`, do
-login with username `admin` and password the provided one with `ADMIN_PASSWORD` env var
-and download the compressed copies from the server.
+Open `http://<server-ip>:8080`, sign in with username `admin` and the password stored in
+`disasterman_admin_password`, browse the node and volume history, and download the files or
+archive you need.
 
-## Console
-Restore process from the _server_ node it's easy from the node desired to restore:
+## Console (Server Container)
+Because agent containers mount `/volumes` read-only and SSH keys are restricted to update-only
+by default, run CLI restores from the server container into a staging directory and then copy
+the restored data to the target volume:
+
+```bash
+# Find the running server container on the backup server node
+SERVER_CONTAINER="$(docker ps -q -f name=disasterman_disasterman)"
+
+# Example: restore a named volume from 10 days ago into a staging directory
+docker exec "$SERVER_CONTAINER" \
+    rdiff-backup --restore-as-of 10D /backups/<node-hostname>/<volume-name> /tmp/restore-staging/<volume-name>
 ```
-# example of restore of all volumes in a node from 10 days ago.
-rdiff-backup --restore-as-of 10D $SERVER::/backups/$(/bin/hostname)/volumes /volumes
+
+# Operations & Maintenance
+
+## Rotating SSH Keys
+Docker Swarm secrets are immutable. To rotate the agent keypair without downtime:
+
+1. Generate a new ed25519 keypair (`agent_ssh_key_v2` / `agent_ssh_key_v2.pub`).
+2. Create a combined public key file containing both the current and new public keys, and create a new secret `disasterman_agent_ssh_pub_v2`.
+3. Update `stack.yml` so `disasterman` references `disasterman_agent_ssh_pub_v2` and redeploy (`docker stack deploy -c stack.yml disasterman`).
+4. Create `disasterman_agent_ssh_key_v2` with the new private key, update `stack.yml` for `agent`, and redeploy.
+5. Once all agents succeed with the new key, create `disasterman_agent_ssh_pub_v3` containing only the new public key, update `stack.yml`, redeploy, and remove the old secrets (`docker secret rm ...`).
+
+To rotate the server SSH host key, follow the same staged approach by putting both the old and new host public keys in `disasterman_server_known_hosts_v2` before switching `disasterman_server_ssh_host_key_v2`, then removing the old host key from `known_hosts` once the server is updated.
+
+## Retention Policy
+`rdiff-backup` keeps all historical increments indefinitely until pruned. Schedule periodic
+pruning on the backup server node (for example, keeping 30 days of increments):
+
+```bash
+SERVER_CONTAINER="$(docker ps -q -f name=disasterman_disasterman)"
+
+# Prune increments older than 30 days for every backed-up node
+docker exec "$SERVER_CONTAINER" bash -c '
+set -euo pipefail
+for node_dir in /backups/*; do
+    [ -d "$node_dir/rdiff-backup-data" ] || continue
+    rdiff-backup --remove-older-than 30D --force "$node_dir"
+done
+'
+```
+
+## Periodic Restore Testing
+Verify backup integrity and practice restores on a regular schedule (for example, monthly):
+
+```bash
+SERVER_CONTAINER="$(docker ps -q -f name=disasterman_disasterman)"
+
+# 1. Verify rdiff-backup metadata and SHA-1 checksums for a node
+docker exec "$SERVER_CONTAINER" rdiff-backup --verify /backups/<node-hostname>
+
+# 2. Perform a test restore of a critical volume into a temporary directory
+docker exec "$SERVER_CONTAINER" bash -c '
+set -euo pipefail
+TEST_DIR="$(mktemp -d /tmp/restore-test.XXXXXX)"
+trap "rm -rf \"$TEST_DIR\"" EXIT
+rdiff-backup --restore-as-of now /backups/<node-hostname>/<volume-name> "$TEST_DIR/restored"
+ls -la "$TEST_DIR/restored"
+'
 ```
