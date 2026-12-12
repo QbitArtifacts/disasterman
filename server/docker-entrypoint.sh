@@ -439,33 +439,54 @@ if [[ "$ENABLE_LEGACY_SSHD" -eq 1 ]]; then
     SSHD_PID=$!
 fi
 
-log "INFO" "Starting rdiffweb server..."
-run_as_effective_user rdiffweb -f "$RDW_CONF" &
-RDIFFWEB_PID=$!
+start_and_wait_rdiffweb() {
+    log "INFO" "Starting rdiffweb server..."
+    run_as_effective_user rdiffweb -f "$RDW_CONF" &
+    RDIFFWEB_PID=$!
 
-RDIFFWEB_START_TIMEOUT="${RDIFFWEB_START_TIMEOUT:-30}"
-log "INFO" "Waiting for rdiffweb to become ready (timeout: ${RDIFFWEB_START_TIMEOUT}s)..."
-ready=0
-for ((i = 1; i <= RDIFFWEB_START_TIMEOUT; i++)); do
-    if ! kill -0 "$RDIFFWEB_PID" 2>/dev/null; then
+    local timeout="${RDIFFWEB_START_TIMEOUT:-30}"
+    log "INFO" "Waiting for rdiffweb to become ready (timeout: ${timeout}s)..."
+    local i
+    for ((i = 1; i <= timeout; i++)); do
+        if ! kill -0 "$RDIFFWEB_PID" 2>/dev/null; then
+            wait "$RDIFFWEB_PID" 2>/dev/null || true
+            RDIFFWEB_PID=""
+            return 1
+        fi
+        if [[ -n "$SSHD_PID" ]] && ! kill -0 "$SSHD_PID" 2>/dev/null; then
+            log "ERROR" "sshd exited unexpectedly during startup."
+            shutdown_services
+            exit 1
+        fi
+        if curl -fsS --max-time 2 http://127.0.0.1:8080/login/ >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 2
+}
+
+RDW_DB="${RDIFFWEB_CONF_DIR}/rdw.db"
+HAD_EXISTING_RDW_DB=0
+[[ -f "$RDW_DB" ]] && HAD_EXISTING_RDW_DB=1
+
+rdw_status=0
+start_and_wait_rdiffweb || rdw_status=$?
+
+if [[ "$rdw_status" -eq 1 && "$HAD_EXISTING_RDW_DB" -eq 1 ]]; then
+    legacy_backup="${RDW_DB}.legacy.$(date -u +'%Y%m%dT%H%M%SZ').bak"
+    log "WARN" "rdiffweb exited during startup with an existing database (likely legacy v1.x schema). Moving '$RDW_DB' to '$legacy_backup' and reinitializing cleanly from ADMIN_PASSWORD env var (backups in '$BACKUPS_DIR' are untouched)..."
+    mv -f "$RDW_DB" "$legacy_backup"
+    rdw_status=0
+    start_and_wait_rdiffweb || rdw_status=$?
+fi
+
+if [[ "$rdw_status" -ne 0 ]]; then
+    if [[ "$rdw_status" -eq 1 ]]; then
         log "ERROR" "rdiffweb exited unexpectedly during startup."
-        shutdown_services
-        exit 1
+    else
+        log "ERROR" "rdiffweb did not become ready within ${RDIFFWEB_START_TIMEOUT:-30}s."
     fi
-    if [[ -n "$SSHD_PID" ]] && ! kill -0 "$SSHD_PID" 2>/dev/null; then
-        log "ERROR" "sshd exited unexpectedly during startup."
-        shutdown_services
-        exit 1
-    fi
-    if curl -fsS --max-time 2 http://127.0.0.1:8080/login/ >/dev/null 2>&1; then
-        ready=1
-        break
-    fi
-    sleep 1
-done
-
-if [[ "$ready" -ne 1 ]]; then
-    log "ERROR" "rdiffweb did not become ready within ${RDIFFWEB_START_TIMEOUT}s."
     shutdown_services
     exit 1
 fi
