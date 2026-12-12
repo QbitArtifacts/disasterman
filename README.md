@@ -100,15 +100,49 @@ run globally on all other nodes (`node.labels.backups != server`).
 
 ### Server
 * `HEADER_NAME` — Header title shown in the rdiffweb UI (default: `DisasterMan`).
-* `ADMIN_PASSWORD_FILE` — Path to the file/secret containing the `admin` user password (default: `/run/secrets/admin_password`). `ADMIN_PASSWORD` is also accepted as a fallback, but secrets are strongly recommended.
+* `DEFAULT_THEME` — UI color theme (`default`, `blue`, `orange`, or `custom`; default: `orange`).
+* `EXTERNAL_URL` — Public base URL used for redirects and email notification links when served behind a TLS reverse proxy (e.g. `https://backups.example.com`).
+* `ADMIN_USER` — Administrator username created/managed on startup with `/backups` as its root directory (default: `admin`).
+* `ADMIN_PASSWORD_FILE` — Path to the file/secret containing the administrator password (default: `/run/secrets/admin_password`). `ADMIN_PASSWORD` is also accepted as a fallback, but secrets are strongly recommended. The password is supplied to rdiffweb via `RDIFFWEB_ADMIN_PASSWORD` and stored using Argon2 hashing rather than written to `rdw.conf`.
+* `LOG_LEVEL` — rdiffweb logging level (`ERROR`, `WARN`, `INFO`, or `DEBUG`; default: `INFO`). Logs stream to container stdout/stderr (`docker service logs disasterman_disasterman`).
+* `MAX_DEPTH` — Maximum directory depth scanned under `/backups` to discover repositories (default: `3`).
 * `SSH_AUTHORIZED_KEY_FILE` — Path to the agent SSH public key(s) (default: `/run/secrets/agent_ssh_pub`).
 * `SSH_HOST_KEY_FILE` — Path to the server SSH private host key (default: `/run/secrets/server_ssh_host_key`). If omitted, a persistent key is generated in `SSH_HOST_KEYS_DIR` (`/etc/ssh/host_keys`).
 * `SSH_ALLOW_RESTORE` — By default (`false`), agent SSH keys are restricted with `rdiff-backup --server --restrict-update-only /backups` so agents can push backups but cannot read or overwrite other nodes' backups. Set to `true` only if you need remote CLI restores over the agent key (`--restrict /backups`).
-* `SMTP_HOST` — SMTP server hostname used for notifications.
-* `SMTP_ENCRYPTION` — SMTP encryption mode (`ssl`, `starttls`, or empty for none).
+* `SMTP_HOST` — SMTP server used for email notifications in `<host>` or `<host>:<port>` format (e.g. `smtp.example.com:587`).
+* `SMTP_ENCRYPTION` — SMTP encryption mode (`none`, `ssl`, or `starttls`; default: `none`).
 * `SMTP_FROM` — Sender email address (`From:`) for notifications.
 * `SMTP_USERNAME` — Username for SMTP authentication.
-* `SMTP_PASSWORD_FILE` — Path to the secret containing the SMTP password (default: `/run/secrets/smtp_password`). `SMTP_PASSWORD` is also accepted as a fallback.
+* `SMTP_PASSWORD_FILE` — Path to the secret containing the SMTP password (default: `/run/secrets/smtp_password`). `SMTP_PASSWORD` is also accepted as a fallback and passed to rdiffweb via `RDIFFWEB_EMAIL_PASSWORD`.
+* `EMAIL_NOTIFICATION_TIME` — Daily time (`HH:MM`) when inactive-backup notification emails are sent (default: `23:00`).
+
+# Exposing the Web UI Securely Behind TLS
+The server container runs rdiffweb over plain HTTP on port `8080`. Do not expose port `8080` directly to the internet; place a TLS-terminating reverse proxy (such as Nginx, Traefik, or Caddy) in front of the `disasterman` service:
+
+1. In `stack.yml`, remove the direct `ports:` mapping (when the reverse proxy shares a Docker Swarm overlay network with `disasterman`) or restrict it to loopback (`127.0.0.1:8080:8080` when the proxy runs on the same host).
+2. Set `EXTERNAL_URL=https://backups.example.com` on the `disasterman` service so rdiffweb generates HTTPS links in redirects and email notifications.
+3. Configure your reverse proxy to forward `Host`, `X-Real-IP`, `X-Forwarded-For`, and `X-Forwarded-Proto`:
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name backups.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/backups.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/backups.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 300s;
+    }
+}
+```
+
+If you use Traefik in Docker Swarm, attach the `disasterman` service to your Traefik overlay network, omit `ports:`, and route HTTPS traffic to `loadbalancer.server.port=8080` with `EXTERNAL_URL` set to your public HTTPS domain.
 
 # Backup Process
 On startup, each agent loads its SSH private key and server `known_hosts` from runtime secrets,
@@ -124,9 +158,10 @@ runs an initial backup (unless `RUN_INITIAL_BACKUP=false`), and installs the cro
 # Restore Process
 
 ## Web Interface
-Open `http://<server-ip>:8080`, sign in with username `admin` and the password stored in
-`disasterman_admin_password`, browse the node and volume history, and download the files or
-archive you need.
+Open your TLS reverse proxy URL (for example, `https://backups.example.com`; or `http://<server-ip>:8080`
+if exposed directly on an internal network), sign in with the `ADMIN_USER` account (default `admin`)
+and the password stored in `disasterman_admin_password`, browse the node and volume history, and
+download the files or archive you need.
 
 ## Console (Server Container)
 Because agent containers mount `/volumes` read-only and SSH keys are restricted to update-only

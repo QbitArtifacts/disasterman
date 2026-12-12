@@ -34,19 +34,28 @@ services:
         image: qbitartifacts/disasterman:${DISASTERMAN_VERSION:-1.0.0}
         environment:
             - HEADER_NAME=DisasterMan
+            - DEFAULT_THEME=orange
+            - ADMIN_USER=admin
             - ADMIN_PASSWORD_FILE=/run/secrets/admin_password
             - SSH_AUTHORIZED_KEY_FILE=/run/secrets/agent_ssh_pub
             - SSH_HOST_KEY_FILE=/run/secrets/server_ssh_host_key
-            #- SMTP_HOST=smtp.example.com
+            #- EXTERNAL_URL=https://backups.example.com
+            #- LOG_LEVEL=INFO
+            #- MAX_DEPTH=3
+            #- SMTP_HOST=smtp.example.com:587
             #- SMTP_ENCRYPTION=starttls
             #- SMTP_FROM=disasterman@example.com
             #- SMTP_USERNAME=myuser@example.com
             #- SMTP_PASSWORD_FILE=/run/secrets/smtp_password
+            #- EMAIL_NOTIFICATION_TIME=23:00
         secrets:
             - admin_password
             - agent_ssh_pub
             - server_ssh_host_key
             #- smtp_password
+        # Recommended for production: remove this direct port mapping (or bind to
+        # 127.0.0.1:8080:8080) and expose port 8080 behind a TLS reverse proxy
+        # (Nginx, Traefik, or Caddy) with EXTERNAL_URL set to the HTTPS URL.
         ports:
             - 8080:8080
         volumes:

@@ -1,25 +1,34 @@
-FROM debian:bullseye-slim
+FROM debian:bookworm-slim
+
+ARG RDIFFWEB_VERSION=7.2.2
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        gettext-base \
-        wget \
+        ca-certificates \
         curl \
-        sqlite3 \
-        rdiff-backup \
+        gettext-base \
         openssh-server \
-        python3-pip \
-        python3-ldap \
+        python3 \
+        python3-venv \
+        rdiff-backup \
     && rm -rf /var/lib/apt/lists/* \
     && rm -f /etc/ssh/ssh_host_*
 
-RUN pip3 install --no-cache-dir rdiffweb==1.1.0
+RUN python3 -m venv /opt/rdiffweb \
+    && /opt/rdiffweb/bin/pip install --no-cache-dir "rdiffweb==${RDIFFWEB_VERSION}"
 
-RUN mkdir -p /run/sshd /root/.ssh /etc/ssh/host_keys \
+ENV PATH="/opt/rdiffweb/bin:${PATH}"
+
+RUN mkdir -p /run/sshd /root/.ssh /etc/ssh/host_keys /etc/rdiffweb /backups \
     && chmod 700 /root/.ssh /etc/ssh/host_keys
 
 COPY server/rdw.conf.dist /rdw.conf.dist
 COPY server/docker-entrypoint.sh /docker-entrypoint.sh
 RUN chmod +x /docker-entrypoint.sh
+
+EXPOSE 22 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/login/ >/dev/null || exit 1
 
 CMD ["/docker-entrypoint.sh"]

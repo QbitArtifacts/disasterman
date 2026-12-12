@@ -9,24 +9,57 @@ log() {
 
 SSHD_PID=""
 RDIFFWEB_PID=""
-COOKIE_JAR=""
+SHUTTING_DOWN=0
 
-cleanup() {
-    if [[ -n "$COOKIE_JAR" ]]; then
-        rm -f "$COOKIE_JAR"
+shutdown_services() {
+    local pids=()
+    [[ -n "$RDIFFWEB_PID" ]] && kill -0 "$RDIFFWEB_PID" 2>/dev/null && pids+=("$RDIFFWEB_PID")
+    [[ -n "$SSHD_PID" ]] && kill -0 "$SSHD_PID" 2>/dev/null && pids+=("$SSHD_PID")
+
+    if [[ "${#pids[@]}" -eq 0 ]]; then
+        return 0
     fi
+
+    for pid in "${pids[@]}"; do
+        kill -TERM "$pid" 2>/dev/null || true
+    done
+
+    local deadline=$((SECONDS + 10))
+    while (( SECONDS < deadline )); do
+        local alive=0
+        for pid in "${pids[@]}"; do
+            if kill -0 "$pid" 2>/dev/null; then
+                alive=1
+                break
+            fi
+        done
+        if [[ "$alive" -eq 0 ]]; then
+            break
+        fi
+        sleep 0.2
+    done
+
+    for pid in "${pids[@]}"; do
+        if kill -0 "$pid" 2>/dev/null; then
+            log "WARN" "Process $pid did not stop within grace period; sending SIGKILL."
+            kill -KILL "$pid" 2>/dev/null || true
+        fi
+        wait "$pid" 2>/dev/null || true
+    done
 }
 
-force_exit() {
-    log "INFO" "Shutdown signal received, stopping server..."
-    [[ -n "$RDIFFWEB_PID" ]] && kill "$RDIFFWEB_PID" 2>/dev/null || true
-    [[ -n "$SSHD_PID" ]] && kill "$SSHD_PID" 2>/dev/null || true
-    cleanup
+handle_signal() {
+    if [[ "$SHUTTING_DOWN" -eq 1 ]]; then
+        return
+    fi
+    SHUTTING_DOWN=1
+    log "INFO" "Shutdown signal received, stopping SSH and rdiffweb..."
+    shutdown_services
+    log "INFO" "Shutdown complete."
     exit 0
 }
 
-trap force_exit SIGINT SIGTERM
-trap cleanup EXIT
+trap handle_signal SIGINT SIGTERM
 
 # Load admin password from Docker secret file or environment variable
 ADMIN_PASSWORD_FILE="${ADMIN_PASSWORD_FILE:-/run/secrets/admin_password}"
@@ -44,12 +77,25 @@ if [[ -z "${SMTP_PASSWORD:-}" && -s "$SMTP_PASSWORD_FILE" ]]; then
     SMTP_PASSWORD="$(tr -d '\r\n' < "$SMTP_PASSWORD_FILE")"
 fi
 
+export ADMIN_USER="${ADMIN_USER:-admin}"
 export HEADER_NAME="${HEADER_NAME:-DisasterMan}"
+export DEFAULT_THEME="${DEFAULT_THEME:-orange}"
+export EXTERNAL_URL="${EXTERNAL_URL:-}"
+export LOG_LEVEL="${LOG_LEVEL:-INFO}"
+export MAX_DEPTH="${MAX_DEPTH:-3}"
 export SMTP_HOST="${SMTP_HOST:-}"
-export SMTP_ENCRYPTION="${SMTP_ENCRYPTION:-}"
+export SMTP_ENCRYPTION="${SMTP_ENCRYPTION:-none}"
 export SMTP_FROM="${SMTP_FROM:-}"
 export SMTP_USERNAME="${SMTP_USERNAME:-}"
-export SMTP_PASSWORD="${SMTP_PASSWORD:-}"
+export EMAIL_NOTIFICATION_TIME="${EMAIL_NOTIFICATION_TIME:-23:00}"
+
+# Supply secrets to rdiffweb via environment variables instead of writing them to rdw.conf
+export RDIFFWEB_ADMIN_PASSWORD="$ADMIN_PASSWORD"
+unset ADMIN_PASSWORD
+if [[ -n "${SMTP_PASSWORD:-}" ]]; then
+    export RDIFFWEB_EMAIL_PASSWORD="$SMTP_PASSWORD"
+    unset SMTP_PASSWORD
+fi
 
 # Configure SSH host key (injected secret or persistent directory)
 SSH_HOST_KEY_FILE="${SSH_HOST_KEY_FILE:-/run/secrets/server_ssh_host_key}"
@@ -133,31 +179,69 @@ Subsystem sftp internal-sftp
 EOF
 chmod 600 "$SSHD_CONFIG"
 
-log "INFO" "Setting up rdiffweb configuration..."
+log "INFO" "Rendering rdiffweb configuration..."
 mkdir -p /etc/rdiffweb /backups
-envsubst '$HEADER_NAME $SMTP_HOST $SMTP_ENCRYPTION $SMTP_FROM $SMTP_USERNAME $SMTP_PASSWORD' < /rdw.conf.dist > /etc/rdiffweb/rdw.conf
+envsubst '$ADMIN_USER $HEADER_NAME $DEFAULT_THEME $EXTERNAL_URL $LOG_LEVEL $MAX_DEPTH $SMTP_HOST $SMTP_ENCRYPTION $SMTP_FROM $SMTP_USERNAME $EMAIL_NOTIFICATION_TIME' \
+    < /rdw.conf.dist > /etc/rdiffweb/rdw.conf
+chmod 600 /etc/rdiffweb/rdw.conf
+
+log "INFO" "Validating rdiffweb configuration..."
+if ! rdiffweb --test-config -f /etc/rdiffweb/rdw.conf; then
+    log "ERROR" "rdiffweb configuration validation failed."
+    exit 1
+fi
 
 log "INFO" "Starting SSH server..."
 /usr/sbin/sshd -D -e -f "$SSHD_CONFIG" &
 SSHD_PID=$!
 
-log "INFO" "Starting rdiffweb GUI server..."
-rdiffweb > /dev/null 2>&1 &
+log "INFO" "Starting rdiffweb server..."
+rdiffweb -f /etc/rdiffweb/rdw.conf &
 RDIFFWEB_PID=$!
 
-log "INFO" "Waiting for rdiffweb to initialize..."
-sleep 2
+RDIFFWEB_START_TIMEOUT="${RDIFFWEB_START_TIMEOUT:-30}"
+log "INFO" "Waiting for rdiffweb to become ready (timeout: ${RDIFFWEB_START_TIMEOUT}s)..."
+ready=0
+for ((i = 1; i <= RDIFFWEB_START_TIMEOUT; i++)); do
+    if ! kill -0 "$RDIFFWEB_PID" 2>/dev/null; then
+        log "ERROR" "rdiffweb exited unexpectedly during startup."
+        shutdown_services
+        exit 1
+    fi
+    if ! kill -0 "$SSHD_PID" 2>/dev/null; then
+        log "ERROR" "sshd exited unexpectedly during startup."
+        shutdown_services
+        exit 1
+    fi
+    if curl -fsS --max-time 2 http://127.0.0.1:8080/login/ >/dev/null 2>&1; then
+        ready=1
+        break
+    fi
+    sleep 1
+done
 
-log "INFO" "Setting up admin user and repositories..."
-PASSWORD_HASH="$(printf '%s' "$ADMIN_PASSWORD" | sha1sum | cut -f1 -d' ')"
-sqlite3 /etc/rdiffweb/rdw.db "UPDATE users SET Password='${PASSWORD_HASH}', UserRoot='/backups';"
+if [[ "$ready" -ne 1 ]]; then
+    log "ERROR" "rdiffweb did not become ready within ${RDIFFWEB_START_TIMEOUT}s."
+    shutdown_services
+    exit 1
+fi
 
-COOKIE_JAR="$(mktemp /tmp/rdiffweb-cookies.XXXXXX)"
-curl -fsS --cookie-jar "$COOKIE_JAR" -F "login=admin" -F "password=$ADMIN_PASSWORD" http://127.0.0.1:8080/login > /dev/null
-curl -fsS --cookie "$COOKIE_JAR" -F "action=update_repos" http://127.0.0.1:8080/prefs/general/ > /dev/null
-rm -f "$COOKIE_JAR"
-COOKIE_JAR=""
+log "INFO" "Server initialization complete (sshd PID=$SSHD_PID, rdiffweb PID=$RDIFFWEB_PID)."
 
-log "INFO" "Server initialization complete."
-
+set +e
 wait -n "$SSHD_PID" "$RDIFFWEB_PID"
+exit_code=$?
+set -e
+
+if [[ "$SHUTTING_DOWN" -eq 1 ]]; then
+    exit 0
+fi
+
+if ! kill -0 "$SSHD_PID" 2>/dev/null; then
+    log "ERROR" "sshd exited unexpectedly (status $exit_code); shutting down rdiffweb..."
+elif ! kill -0 "$RDIFFWEB_PID" 2>/dev/null; then
+    log "ERROR" "rdiffweb exited unexpectedly (status $exit_code); shutting down sshd..."
+fi
+
+shutdown_services
+exit "${exit_code:-1}"
