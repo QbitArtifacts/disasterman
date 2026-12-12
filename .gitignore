@@ -1,2 +1,6 @@
 **.swp
 /.idea
+*.key
+*.pem
+known_hosts
+agent.pub

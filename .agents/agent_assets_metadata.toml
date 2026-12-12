@@ -1,0 +1,44 @@
+uploads = []
+generated = []
+
+[[outputs]]
+id = "7K13pnpi3CV5h_cqZnvtw"
+uri = "file://attached_assets/generated_images/disasterman-logo.png"
+type = "image"
+title = "Logo de DisasterMan (PNG transparente)"
+description = "Logotipo en alta resolución con fondo transparente listo para README, avatar o cabecera de rdiffweb."
+logical_id = "2c3daf1f-79de-4f8d-ac71-a51751f9ce2a"
+content_hash = "sha256:3a753c7541675f4e939ae31bc334c228573f1a0e990a230ed464696c77451227"
+size = 644159
+mtime_ms = 1797098426292
+storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:70925702-1f5b-4be3-9423-cb3200194b16/2c3daf1f-79de-4f8d-ac71-a51751f9ce2a/1e6c8f4d-801e-4655-9a59-ed1a6fc3b28c"
+storage_version_token = "1797098446067182"
+content_type = "image/png"
+
+[[outputs]]
+id = "1iPcWj84zc91Wi3yzkV5s"
+uri = "file://attached_assets/generated_images/disasterman-logo.svg"
+type = "image"
+title = "Logo de DisasterMan (SVG vectorial)"
+description = "Archivo vectorial escalable del logotipo de DisasterMan para web, favicon e impresión."
+logical_id = "eb3d3a46-5fbb-46d0-b6ff-64d12581d72b"
+content_hash = "sha256:315d4d36a403b9936431b2a0595330625c64a4d1e3d68f355486d277978f6009"
+size = 15719
+mtime_ms = 1797098412986
+storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:70925702-1f5b-4be3-9423-cb3200194b16/eb3d3a46-5fbb-46d0-b6ff-64d12581d72b/f8373fe5-ebef-4f01-b395-b7b66aa1d583"
+storage_version_token = "1797098446458102"
+content_type = "image/svg+xml"
+
+[[outputs]]
+id = "9n8e2DFiEX_YGMd-L8n-Z"
+uri = "file://docs/panel-dashboard.jpg"
+type = "image"
+title = "Captura del panel web de DisasterMan"
+description = "Vista principal del panel con nodos Swarm, volúmenes protegidos, estado Hot Restore y actividad reciente."
+logical_id = "70d8bb43-2439-4c54-b39d-a013a63cd94c"
+content_hash = "sha256:fb719a7a4c1dc21ecfcfeffdf9cbc6ff888225df7077e7c2c2e3e09431728c1e"
+size = 113959
+mtime_ms = 1797113493968
+storage_uri = "gcs://replit-rams-assets-janeway/rams/assets/repl:70925702-1f5b-4be3-9423-cb3200194b16/70d8bb43-2439-4c54-b39d-a013a63cd94c/22091d20-02b5-4b3f-80e4-1317ffa31e0b"
+storage_version_token = "1797113509053379"
+content_type = "image/jpeg"

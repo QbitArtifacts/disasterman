@@ -3,23 +3,50 @@ version: '3.7'
 volumes:
     backups:
     web:
+
 networks:
     backups:
+        driver: overlay
+        driver_opts:
+            encrypted: "true"
 
 services:
     disasterman:
-        image: qbitartifacts/disasterman:master
+        image: qbitartifacts/disasterman:${DISASTERMAN_VERSION:-2.0.0}
         environment:
+            - BACKUP_MODE=auto
+            - AUTO_PAIRING=true
+            # Scheduled every day at 04:00 UTC
+            - CRON_SCHEDULE=0 4 * * *
+            - AGENT_SERVICE=agent
+            - AGENT_SSH_PORT=2222
+            - PAIRING_PORT=8081
+            - SERVER_RUN_USER=auto
             - HEADER_NAME=DisasterMan
-            - ADMIN_PASSWORD=admin123
-            #- SMTP_SERVER=smtp.gmail.com
+            - DEFAULT_THEME=orange
+            - ADMIN_USER=admin
+            # Set your own password, or leave commented out to auto-generate one on first boot (printed in logs)
+            #- ADMIN_PASSWORD=change-me-to-a-strong-password
+            # Optional shared token to authenticate internal public-key pairing inside the encrypted overlay network
+            #- CLUSTER_TOKEN=change-me-optional-token
+            #- CHOWN_ON_START=false
+            #- EXTERNAL_URL=https://backups.example.com
+            #- LOG_LEVEL=INFO
+            #- MAX_DEPTH=3
+            #- SMTP_HOST=smtp.example.com:587
             #- SMTP_ENCRYPTION=starttls
+            #- SMTP_FROM=disasterman@example.com
             #- SMTP_USERNAME=myuser@example.com
-            #- SMTP_PASSWORD=mypassword
+            #- SMTP_PASSWORD=your-smtp-password
+            #- EMAIL_NOTIFICATION_TIME=23:00
+        # Recommended for production: bind to 127.0.0.1:8080:8080 and expose behind a TLS reverse proxy
+        # (Nginx, Traefik, or Caddy) with EXTERNAL_URL set to the HTTPS URL.
+        # Note: PAIRING_PORT (8081) is intentionally NOT published; it is internal to the encrypted 'backups' network.
         ports:
             - 8080:8080
         volumes:
             - backups:/backups
+            # Persistent volume for DisasterMan web panel database, generated admin password, and SSH keys
             - web:/etc/rdiffweb
         networks:
             - backups
@@ -27,13 +54,25 @@ services:
             placement:
                 constraints:
                     - node.labels.backups == server
+
     agent:
-        image: qbitartifacts/disasterman-agent:master
+        image: qbitartifacts/disasterman-agent:${DISASTERMAN_VERSION:-2.0.0}
         environment:
-            # scheduled everyday at 4:00AM
-            - CRON_SCHEDULE=0 4 * * *
+            - BACKUP_MODE=auto
+            - AUTO_PAIRING=true
+            - NODE_NAME={{.Node.Hostname}}
             - SERVER=disasterman
+            - AGENT_SSH_PORT=2222
+            - PAIRING_PORT=8081
+            - SERVER_PUBKEY_SYNC_INTERVAL=60
+            # Enable hot restore directly into Docker volumes by default.
+            # For sensitive/read-only nodes, set ALLOW_HOT_RESTORE=false and mount /volumes:ro below.
+            - ALLOW_HOT_RESTORE=true
+            # Optional: must match server's CLUSTER_TOKEN if set
+            #- CLUSTER_TOKEN=change-me-optional-token
         volumes:
+            # Mounted read-write by default to support hot restore.
+            # Change to /var/lib/docker/volumes:/volumes:ro on nodes that must remain strictly read-only.
             - /var/lib/docker/volumes:/volumes
         networks:
             - backups
