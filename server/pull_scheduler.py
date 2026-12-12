@@ -165,11 +165,28 @@ def run_pull_script(script_path: str) -> int:
     return rc
 
 
+def _sleep_interruptible(seconds: float) -> None:
+    deadline = time.monotonic() + max(0.0, seconds)
+    while not _stop_requested:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(remaining, 1.0))
+
+
 def main(argv=None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     schedule_expr = os.environ.get("CRON_SCHEDULE", "0 4 * * *")
     pull_script = os.environ.get("PULL_BACKUP_SCRIPT", "/usr/local/bin/pull_backups.sh")
     run_initial = os.environ.get("RUN_INITIAL_BACKUP", "true").lower() == "true"
+    try:
+        initial_max_retries = max(0, int(os.environ.get("INITIAL_BACKUP_MAX_RETRIES", "5")))
+    except ValueError:
+        initial_max_retries = 5
+    try:
+        initial_retry_delay = max(1, int(os.environ.get("INITIAL_BACKUP_RETRY_DELAY", "30")))
+    except ValueError:
+        initial_retry_delay = 30
 
     if "--validate" in args:
         try:
@@ -192,7 +209,18 @@ def main(argv=None) -> int:
 
     if run_initial and not _stop_requested:
         log("INFO", "Running initial pull backup cycle...")
-        run_pull_script(pull_script)
+        rc = run_pull_script(pull_script)
+        attempt = 0
+        while rc != 0 and attempt < initial_max_retries and not _stop_requested:
+            attempt += 1
+            log(
+                "INFO",
+                f"Initial pull backup did not complete cleanly (status {rc}); retrying in {initial_retry_delay}s (attempt {attempt}/{initial_max_retries}, waiting for rolling agent updates/key sync)...",
+            )
+            _sleep_interruptible(initial_retry_delay)
+            if _stop_requested:
+                break
+            rc = run_pull_script(pull_script)
 
     while not _stop_requested:
         now = datetime.datetime.now(datetime.timezone.utc)
